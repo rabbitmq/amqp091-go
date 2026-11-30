@@ -981,6 +981,26 @@ func TestDialConfigDoesNotMutateCallerProvidedTLSClientConfig(t *testing.T) {
 	}
 }
 
+func TestDialConfigDoesNotMutateCallerProvidedRecovery(t *testing.T) {
+	recovery := &Recovery{}
+	config := Config{
+		Recovery: recovery,
+		Dial: func(network, addr string) (net.Conn, error) {
+			client, server := net.Pipe()
+			_ = server.Close()
+			return client, nil
+		},
+	}
+
+	if _, err := DialConfig("amqp://localhost/", config); err == nil {
+		t.Fatal("expected the handshake to fail on a closed pipe")
+	}
+
+	if recovery.ReconnectionConfig != nil || recovery.ConnectionRecovery != nil || recovery.TopologyRecovery != nil {
+		t.Fatalf("DialConfig filled in defaults on the caller-owned Recovery: %+v", *recovery)
+	}
+}
+
 const (
 	testQueue1             = "test-queue-1"
 	testQueue2             = "test-queue-2"

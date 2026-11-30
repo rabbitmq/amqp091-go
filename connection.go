@@ -414,6 +414,9 @@ func DialConfig(url string, config Config) (*Connection, error) {
 	}
 
 	if config.Recovery != nil {
+		recovery := *config.Recovery
+		config.Recovery = &recovery
+
 		if config.Recovery.ReconnectionConfig == nil {
 			config.Recovery.ReconnectionConfig = DefaultReconnectionConfig.Clone()
 		}
