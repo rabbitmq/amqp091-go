@@ -397,6 +397,7 @@ func DialConfig(url string, config Config) (*Connection, error) {
 		// If ServerName has not been specified in TLSClientConfig,
 		// set it to the URI host used for this connection.
 		if config.TLSClientConfig.ServerName == "" {
+			config.TLSClientConfig = config.TLSClientConfig.Clone()
 			config.TLSClientConfig.ServerName = uri.Host
 		}
 	}
@@ -421,6 +422,9 @@ func DialConfig(url string, config Config) (*Connection, error) {
 	}
 
 	if config.Recovery != nil {
+		recovery := *config.Recovery
+		config.Recovery = &recovery
+
 		if config.Recovery.ReconnectionConfig == nil {
 			config.Recovery.ReconnectionConfig = DefaultReconnectionConfig.Clone()
 		}
@@ -1394,6 +1398,8 @@ func (c *Connection) openStart(config Config) error {
 func (c *Connection) openTune(config Config, auth Authentication) error {
 	if len(config.Properties) == 0 {
 		config.Properties = NewConnectionProperties()
+	} else {
+		config.Properties = cloneMap(config.Properties)
 	}
 
 	config.Properties["capabilities"] = Table{
@@ -1579,7 +1585,9 @@ func tlsConfigFromURI(uri URI) (*tls.Config, error) {
 		}
 
 		certPool = x509.NewCertPool()
-		certPool.AppendCertsFromPEM(data)
+		if !certPool.AppendCertsFromPEM(data) {
+			return nil, fmt.Errorf("parse CA certificate: no valid certificates found in %s", uri.CACertFile)
+		}
 	} else if sysPool, err := x509.SystemCertPool(); err != nil {
 		return nil, fmt.Errorf("load system certificates: %w", err)
 	} else {
