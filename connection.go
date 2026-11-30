@@ -1495,7 +1495,9 @@ func tlsConfigFromURI(uri URI) (*tls.Config, error) {
 		}
 
 		certPool = x509.NewCertPool()
-		certPool.AppendCertsFromPEM(data)
+		if !certPool.AppendCertsFromPEM(data) {
+			return nil, fmt.Errorf("parse CA certificate: no valid certificates found in %s", uri.CACertFile)
+		}
 	} else if sysPool, err := x509.SystemCertPool(); err != nil {
 		return nil, fmt.Errorf("load system certificates: %w", err)
 	} else {
