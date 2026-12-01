@@ -1166,6 +1166,18 @@ func (c *Connection) releaseChannel(ch *Channel) {
 	}
 }
 
+// teardownChannelIfCloseInit unregisters a channel the application closed during
+// recovery and closes its listeners, and reports whether it did so. Recovery
+// must not reopen a channel for which it returns true.
+func (c *Connection) teardownChannelIfCloseInit(ch *Channel) bool {
+	if !ch.closeInit.Load() {
+		return false
+	}
+	c.releaseChannel(ch)
+	ch.cleanup(nil)
+	return true
+}
+
 // reregisterChannel re-adds a channel to the registry if it is missing, without
 // allocating a new id. Used by Channel.reopenIfClosed to restore a channel that
 // topology recovery kept around (see closeChannel) after a broker soft error.
@@ -1828,10 +1840,8 @@ func (c *Connection) Reconnect() (err error) {
 			if err = ch.reconnectChannel(); err != nil {
 				// A channel closed by the application during recovery is
 				// dropped rather than failing the whole attempt.
-				if ch.closeInit.Load() && c.IsRecoveryEnabled() {
+				if c.IsRecoveryEnabled() && c.teardownChannelIfCloseInit(ch) {
 					Logger.Printf("Connection recovery skipped channel %d: closed by the application", ch.id)
-					c.releaseChannel(ch)
-					ch.cleanup(nil)
 					err = nil
 					continue
 				}

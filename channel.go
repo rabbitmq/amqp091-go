@@ -2424,9 +2424,7 @@ func (ch *Channel) reopenIfClosed() {
 	// Close() was called on this channel, so tear it down instead of
 	// re-registering it, which would make the next connection recovery
 	// try to reopen it.
-	if ch.closeInit.Load() {
-		ch.connection.releaseChannel(ch)
-		ch.cleanup(nil)
+	if ch.connection.teardownChannelIfCloseInit(ch) {
 		return
 	}
 
@@ -2444,10 +2442,7 @@ func (ch *Channel) reopenIfClosed() {
 		ch.setClosed()
 		// A Close() that waited for this reopen returns early on the closed
 		// channel, so tear it down here.
-		if ch.closeInit.Load() {
-			ch.connection.releaseChannel(ch)
-			ch.cleanup(nil)
-		}
+		ch.connection.teardownChannelIfCloseInit(ch)
 		return
 	}
 
