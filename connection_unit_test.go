@@ -952,6 +952,61 @@ func TestReopenIfClosedTearsDownChannelClosedDuringReopen(t *testing.T) {
 	}
 }
 
+type ignoreChannelCloseRecovery struct{ *DefaultConnectionRecovery }
+
+func (ignoreChannelCloseRecovery) OnChannelClose(*Channel, *Error) {}
+
+// TestCloseTearsDownChannelKeptAfterSoftError covers a channel closed by a
+// broker soft error and left unrecovered: a later Close() must tear it down.
+func TestCloseTearsDownChannelKeptAfterSoftError(t *testing.T) {
+	rwc, srv := newSession(t)
+	t.Cleanup(func() { _ = rwc.Close() })
+
+	softError := make(chan struct{})
+	go func() {
+		srv.connectionOpen()
+		srv.channelOpen(1)
+		<-softError
+		srv.send(1, &channelClose{ReplyCode: PreconditionFailed, ReplyText: "test"})
+		srv.recv(1, &channelCloseOk{})
+		srv.connectionClose()
+	}()
+
+	conn, err := DialConfig("amqp://guest:guest@localhost:5672/", Config{
+		Dial: func(network, addr string) (net.Conn, error) { return fakeNetConn{rwc}, nil },
+		Recovery: &Recovery{
+			ConnectionRecovery: ignoreChannelCloseRecovery{&DefaultConnectionRecovery{}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("DialConfig: %v", err)
+	}
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel: %v", err)
+	}
+	closes := ch.NotifyClose(make(chan *Error, 1))
+
+	close(softError)
+	select {
+	case err := <-closes:
+		if err == nil || err.Code != PreconditionFailed {
+			t.Fatalf("expected a PRECONDITION_FAILED close, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("channel was not closed by the soft error")
+	}
+
+	if err := ch.Close(); err != nil {
+		t.Fatalf("ch.Close(): %v", err)
+	}
+	assertChannelTornDown(t, conn, ch, closes)
+
+	if err := conn.Close(); err != nil {
+		t.Fatalf("conn.Close(): %v", err)
+	}
+}
+
 // TestDialConfigDefaultsFrameSizeWhenUnset verifies that a caller who never
 // touches Config.FrameSize (the common case for Dial/DialTLS/DialConfig) does
 // not silently negotiate an "unlimited" frame size just because the broker

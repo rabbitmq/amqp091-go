@@ -709,6 +709,9 @@ func (ch *Channel) Close() error {
 	defer ch.reconnecting.Unlock()
 
 	if ch.IsClosed() {
+		// Release a channel that recovery kept registered after an error. This
+		// is a no-op for a channel that is already torn down.
+		ch.connection.teardownChannelIfCloseInit(ch)
 		return nil
 	}
 
@@ -2440,9 +2443,6 @@ func (ch *Channel) reopenIfClosed() {
 			_ = ch.call(&channelClose{ReplyCode: replySuccess, ReplyText: "Topology recovery"}, &channelCloseOk{})
 		}
 		ch.setClosed()
-		// A Close() that waited for this reopen returns early on the closed
-		// channel, so tear it down here.
-		ch.connection.teardownChannelIfCloseInit(ch)
 		return
 	}
 

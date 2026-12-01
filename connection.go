@@ -1166,9 +1166,10 @@ func (c *Connection) releaseChannel(ch *Channel) {
 	}
 }
 
-// teardownChannelIfCloseInit unregisters a channel the application closed during
-// recovery and closes its listeners, and reports whether it did so. Recovery
-// must not reopen a channel for which it returns true.
+// teardownChannelIfCloseInit unregisters a channel the application closed and
+// closes its listeners, and reports whether the application closed it. Both
+// steps are no-ops for a channel that is already torn down. Recovery must not
+// reopen a channel for which it returns true.
 func (c *Connection) teardownChannelIfCloseInit(ch *Channel) bool {
 	if !ch.closeInit.Load() {
 		return false
