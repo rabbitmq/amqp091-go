@@ -774,6 +774,69 @@ func TestDialConfigClosesSocketOnHandshakeError(t *testing.T) {
 	}
 }
 
+func TestOpenShutsDownOnHandshakeEncodeError(t *testing.T) {
+	tests := []struct {
+		name   string
+		server func(srv *server)
+		config func(config *Config)
+	}{
+		{
+			name: "connection.start-ok",
+			server: func(srv *server) {
+				srv.connectionStartWithMechanisms("PLAIN", false)
+			},
+			config: func(config *Config) {
+				config.Locale = strings.Repeat("l", 256)
+			},
+		},
+		{
+			name: "connection.open",
+			server: func(srv *server) {
+				srv.connectionStart()
+				srv.connectionTune()
+			},
+			config: func(config *Config) {
+				config.Vhost = strings.Repeat("v", 256)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+			rwc, srv := newSession(t)
+
+			go func() {
+				srv.expectAMQP()
+				tt.server(srv)
+			}()
+
+			config := defaultConfig()
+			tt.config(&config)
+
+			if _, err := Open(rwc, config); !errors.As(err, new(frameEncodeError)) {
+				t.Fatalf("expected a frame encoding error, got: %v", err)
+			}
+
+			closed := make(chan error, 1)
+			go func() {
+				_, err := srv.S.Read(make([]byte, 1))
+				closed <- err
+			}()
+
+			select {
+			case err := <-closed:
+				if err != io.EOF {
+					t.Fatalf("expected EOF on the server side, got %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Open did not close the transport after a handshake frame failed to encode")
+			}
+		})
+	}
+}
+
 func TestNegotiationEnforcesFrameMinSize(t *testing.T) {
 	tests := []struct {
 		name             string
@@ -896,6 +959,45 @@ func TestTLSConfigFromURIWithCACertAndClientCerts(t *testing.T) {
 
 	if cfg.ServerName != "localhost" {
 		t.Fatalf("expected ServerName localhost, got %q", cfg.ServerName)
+	}
+}
+
+func TestDialConfigDoesNotMutateCallerProvidedTLSClientConfig(t *testing.T) {
+	errDial := errors.New("dial refused")
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+	config := Config{
+		TLSClientConfig: tlsConfig,
+		Dial: func(network, addr string) (net.Conn, error) {
+			return nil, errDial
+		},
+	}
+
+	if _, err := DialConfig("amqps://first.example.com/", config); !errors.Is(err, errDial) {
+		t.Fatalf("expected the dial error, got: %v", err)
+	}
+
+	if tlsConfig.ServerName != "" {
+		t.Fatalf("DialConfig set ServerName on the caller-owned tls.Config: %q", tlsConfig.ServerName)
+	}
+}
+
+func TestDialConfigDoesNotMutateCallerProvidedRecovery(t *testing.T) {
+	recovery := &Recovery{}
+	config := Config{
+		Recovery: recovery,
+		Dial: func(network, addr string) (net.Conn, error) {
+			client, server := net.Pipe()
+			_ = server.Close()
+			return client, nil
+		},
+	}
+
+	if _, err := DialConfig("amqp://localhost/", config); err == nil {
+		t.Fatal("expected the handshake to fail on a closed pipe")
+	}
+
+	if recovery.ReconnectionConfig != nil || recovery.ConnectionRecovery != nil || recovery.TopologyRecovery != nil {
+		t.Fatalf("DialConfig filled in defaults on the caller-owned Recovery: %+v", *recovery)
 	}
 }
 
@@ -1769,23 +1871,40 @@ func TestConnectionCallPrefersShutdownReasonOverClosedRPC(t *testing.T) {
 // TestDialTLSConfigFailureDoesNotDial verifies that an error building the TLS
 // config from the URI is returned before any TCP connection is opened.
 func TestDialTLSConfigFailureDoesNotDial(t *testing.T) {
-	missing := filepath.Join(t.TempDir(), "missing.pem")
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "missing.pem")
+	empty := filepath.Join(dir, "empty.pem")
+	garbage := filepath.Join(dir, "garbage.pem")
+	for path, content := range map[string]string{empty: "", garbage: "not a certificate"} {
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatalf("failed to write %s: %v", path, err)
+		}
+	}
 
-	for name, query := range map[string]string{
-		"cacertfile":     "cacertfile=" + url.QueryEscape(missing),
-		"client-keypair": "certfile=" + url.QueryEscape(missing) + "&keyfile=" + url.QueryEscape(missing),
+	for name, tc := range map[string]struct {
+		query   string
+		path    string
+		pathErr bool
+	}{
+		"cacertfile-missing": {"cacertfile=" + url.QueryEscape(missing), missing, true},
+		"cacertfile-empty":   {"cacertfile=" + url.QueryEscape(empty), empty, false},
+		"cacertfile-garbage": {"cacertfile=" + url.QueryEscape(garbage), garbage, false},
+		"client-keypair":     {"certfile=" + url.QueryEscape(missing) + "&keyfile=" + url.QueryEscape(missing), missing, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dialed := false
-			_, err := DialConfig("amqps://127.0.0.1:5671/?"+query, Config{
+			_, err := DialConfig("amqps://127.0.0.1:5671/?"+tc.query, Config{
 				Dial: func(network, addr string) (net.Conn, error) {
 					dialed = true
 					return nil, errors.New("unexpected dial")
 				},
 			})
+			if err == nil || !strings.Contains(err.Error(), tc.path) {
+				t.Fatalf("expected an error naming %s, got %v", tc.path, err)
+			}
 			var pathErr *os.PathError
-			if !errors.As(err, &pathErr) || pathErr.Path != missing {
-				t.Fatalf("expected error for %s, got %v", missing, err)
+			if tc.pathErr && (!errors.As(err, &pathErr) || pathErr.Path != tc.path) {
+				t.Fatalf("expected *os.PathError for %s, got %v", tc.path, err)
 			}
 			if dialed {
 				t.Fatal("dialer was called although TLS configuration failed")
