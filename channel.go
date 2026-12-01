@@ -2442,6 +2442,12 @@ func (ch *Channel) reopenIfClosed() {
 			_ = ch.call(&channelClose{ReplyCode: replySuccess, ReplyText: "Topology recovery"}, &channelCloseOk{})
 		}
 		ch.setClosed()
+		// A Close() that waited for this reopen returns early on the closed
+		// channel, so tear it down here.
+		if ch.closeInit.Load() {
+			ch.connection.releaseChannel(ch)
+			ch.cleanup(nil)
+		}
 		return
 	}
 

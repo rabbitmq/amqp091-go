@@ -868,6 +868,90 @@ func TestReopenIfClosedSkipsClosedChannel(t *testing.T) {
 	}
 }
 
+// TestReopenIfClosedTearsDownChannelClosedDuringReopen covers a Close() that
+// waits for an in-flight reopen which then fails: the channel must be torn
+// down rather than left closed but registered.
+func TestReopenIfClosedTearsDownChannelClosedDuringReopen(t *testing.T) {
+	rwc, srv := newSession(t)
+	t.Cleanup(func() { _ = rwc.Close() })
+
+	reopenSent := make(chan struct{})
+	rejectReopen := make(chan struct{})
+	go func() {
+		srv.connectionOpen()
+		srv.channelOpen(1)
+		srv.recv(1, &channelOpen{})
+		close(reopenSent)
+		<-rejectReopen
+		srv.send(1, &channelClose{ReplyCode: PreconditionFailed, ReplyText: "test"})
+		srv.recv(1, &channelCloseOk{})
+		srv.connectionClose()
+	}()
+
+	conn, err := DialConfig("amqp://guest:guest@localhost:5672/", Config{
+		Dial:     func(network, addr string) (net.Conn, error) { return fakeNetConn{rwc}, nil },
+		Recovery: &Recovery{},
+	})
+	if err != nil {
+		t.Fatalf("DialConfig: %v", err)
+	}
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel: %v", err)
+	}
+	closes := ch.NotifyClose(make(chan *Error, 1))
+
+	ch.recoveringTopology.Store(true)
+	ch.shutdown(&Error{Code: PreconditionFailed, Reason: "test"})
+
+	reopened := make(chan struct{})
+	go func() {
+		ch.reopenIfClosed()
+		close(reopened)
+	}()
+	select {
+	case <-reopenSent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reopenIfClosed() did not send channel.open")
+	}
+
+	closed := make(chan error, 1)
+	go func() { closed <- ch.Close() }()
+	deadline := time.Now().Add(5 * time.Second)
+	for !ch.closeInit.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("ch.Close() did not mark the channel as closing")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case err := <-closed:
+		t.Fatalf("ch.Close() returned %v before the reopen finished", err)
+	default:
+	}
+	close(rejectReopen)
+
+	select {
+	case <-reopened:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reopenIfClosed() did not return after the reopen was rejected")
+	}
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("ch.Close(): %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ch.Close() did not return")
+	}
+	ch.recoveringTopology.Store(false)
+	assertChannelTornDown(t, conn, ch, closes)
+
+	if err := conn.Close(); err != nil {
+		t.Fatalf("conn.Close(): %v", err)
+	}
+}
+
 // TestDialConfigDefaultsFrameSizeWhenUnset verifies that a caller who never
 // touches Config.FrameSize (the common case for Dial/DialTLS/DialConfig) does
 // not silently negotiate an "unlimited" frame size just because the broker
