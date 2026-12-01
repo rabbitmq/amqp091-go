@@ -4112,6 +4112,21 @@ func TestConnectionRecoveryNoWaitServerNamedQueue(t *testing.T) {
 		t.Fatalf("QueueBind failed: %v", err)
 	}
 
+	// Unbind on another connection, which leaves the record in place, so that
+	// only recovery can restore the binding of the durable queue.
+	adminConn, err := DialConfig(amqpURL, Config{Locale: defaultLocale})
+	if err != nil {
+		t.Fatalf("admin DialConfig failed: %v", err)
+	}
+	defer adminConn.Close()
+	adminCh, err := adminConn.Channel()
+	if err != nil {
+		t.Fatalf("admin Channel failed: %v", err)
+	}
+	if err := adminCh.QueueUnbind(queueName, routingKey, "amq.direct", nil); err != nil {
+		t.Fatalf("admin QueueUnbind failed: %v", err)
+	}
+
 	stateChanged := make(chan *StateChanged, 10)
 	conn.NotifyStateChange(stateChanged)
 	drop(t)
