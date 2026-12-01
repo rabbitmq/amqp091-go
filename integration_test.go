@@ -1814,7 +1814,7 @@ func TestIntegrationConfirmNoWait(t *testing.T) {
 		}
 
 		// A stray confirm.select-ok would arrive before this RPC's reply and fail it.
-		if _, err := ch.QueueDeclarePassive("confirm-nowait", false, true, false, false, nil); err != nil {
+		if _, err := ch.QueueDeclarePassive("confirm-nowait", false, false, true, false, nil); err != nil {
 			t.Fatalf("RPC after Confirm(true) failed: %v", err)
 		}
 
