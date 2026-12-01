@@ -2,9 +2,10 @@ name: amqp091-go
 
 on:
   push:
-    branches: ["*"]
+    branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 jobs:
   build-win32:
