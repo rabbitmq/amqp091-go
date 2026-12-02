@@ -1744,3 +1744,119 @@ func TestTopologyReplayKeepsRecordsRemovedDuringReplay(t *testing.T) {
 		t.Fatalf("could not close connection: %v", err)
 	}
 }
+
+func TestTopologyReplaySkipsRecordsChangedBeforeReplay(t *testing.T) {
+	rwc, srv := newSession(t)
+	defer rwc.Close()
+
+	held := make(chan string)
+	release := make(chan struct{})
+
+	exchanges := []ExchangeConfig{{Name: "ex1", Kind: "direct"}, {Name: "ex2", Kind: "direct"}}
+	removedQueue := QueueConfig{DeclaredName: "q1", ActualName: "q1"}
+	changedQueue := QueueConfig{DeclaredName: "q2", ActualName: "q2"}
+	binding := BindingConfig{Queue: "q3", Key: "k", Exchange: "amq.direct"}
+	exchangeBinding := ExchangeBindingConfig{Destination: "amq.topic", Key: "k", Source: "amq.fanout"}
+
+	go func() {
+		// A failed expectation ends this goroutine, so close the pipe to fail the replay instead of hanging it.
+		defer srv.C.Close()
+
+		srv.connectionOpen()
+		srv.channelOpen(1)
+
+		for range exchanges {
+			srv.recv(1, &exchangeDeclare{})
+			srv.send(1, &exchangeDeclareOk{})
+		}
+		for _, qc := range []QueueConfig{removedQueue, changedQueue} {
+			srv.recv(1, &queueDeclare{})
+			srv.send(1, &queueDeclareOk{Queue: qc.ActualName})
+		}
+		srv.recv(1, &queueBind{})
+		srv.send(1, &queueBindOk{})
+		srv.recv(1, &exchangeBind{})
+		srv.send(1, &exchangeBindOk{})
+
+		// Hold the first replayed exchange while the test changes the records.
+		held <- srv.recv(1, &exchangeDeclare{}).(*exchangeDeclare).Exchange
+		<-release
+		srv.send(1, &exchangeDeclareOk{})
+
+		// Every other entity must be skipped, so the next frame is the close.
+		srv.recv(0, &connectionClose{})
+		srv.send(0, &connectionCloseOk{})
+	}()
+
+	cfg := defaultConfig()
+	cfg.Recovery = &Recovery{
+		ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 1},
+		TopologyRecovery:   &DefaultTopologyRecovery{},
+	}
+	c, err := Open(rwc, cfg)
+	if err != nil {
+		t.Fatalf("could not create connection: %v", err)
+	}
+	ch, err := c.Channel()
+	if err != nil {
+		t.Fatalf("could not open channel: %v", err)
+	}
+	for _, ec := range exchanges {
+		if err := ch.ExchangeDeclare(ec.Name, ec.Kind, false, false, false, false, nil); err != nil {
+			t.Fatalf("ExchangeDeclare error: %v", err)
+		}
+	}
+	for _, qc := range []QueueConfig{removedQueue, changedQueue} {
+		if _, err := ch.QueueDeclare(qc.DeclaredName, false, false, false, false, nil); err != nil {
+			t.Fatalf("QueueDeclare error: %v", err)
+		}
+	}
+	if err := ch.QueueBind(binding.Queue, binding.Key, binding.Exchange, false, nil); err != nil {
+		t.Fatalf("QueueBind error: %v", err)
+	}
+	if err := ch.ExchangeBind(exchangeBinding.Destination, exchangeBinding.Key, exchangeBinding.Source, false, nil); err != nil {
+		t.Fatalf("ExchangeBind error: %v", err)
+	}
+
+	replayErr := make(chan error, 1)
+	go func() {
+		skipped, err := c.recoverConnectionTopology([]*Channel{ch})
+		if len(skipped) > 0 {
+			t.Errorf("expected no skipped entities, got %v", skipped)
+		}
+		replayErr <- err
+	}()
+
+	replayedExchange := <-held
+	removedExchange := exchanges[0].Name
+	if replayedExchange == removedExchange {
+		removedExchange = exchanges[1].Name
+	}
+	// The application deletes or re-declares the entities the replay has not reached yet.
+	c.removeExchange(removedExchange)
+	c.removeQueue(removedQueue.ActualName)
+	redeclared := changedQueue
+	redeclared.Durable = true
+	c.recordQueue(ch.id, redeclared)
+	c.removeBinding(binding)
+	c.removeExchangeBinding(exchangeBinding)
+	close(release)
+
+	if err := <-replayErr; err != nil {
+		t.Fatalf("recoverConnectionTopology error: %v", err)
+	}
+	config := c.getTopologyConfiguration(ch.id, false)
+	if _, ok := config.Exchanges[replayedExchange]; !ok || len(config.Exchanges) != 1 {
+		t.Errorf("expected only exchange %q to stay recorded, got %+v", replayedExchange, config.Exchanges)
+	}
+	if len(config.Queues) != 1 || !reflect.DeepEqual(config.Queues[redeclared.ActualName], redeclared) {
+		t.Errorf("expected only the re-declared queue %+v to stay recorded, got %+v", redeclared, config.Queues)
+	}
+	if len(config.Bindings) != 0 || len(config.ExchangeBindings) != 0 {
+		t.Errorf("expected removed bindings to stay removed, got %+v and %+v", config.Bindings, config.ExchangeBindings)
+	}
+
+	if err := c.Close(); err != nil {
+		t.Fatalf("could not close connection: %v", err)
+	}
+}

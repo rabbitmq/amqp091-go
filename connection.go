@@ -2227,6 +2227,62 @@ func (c *Connection) removeExchangeBinding(ebc ExchangeBindingConfig) {
 	}
 }
 
+// The *RecordMatches methods report whether the given entity is still recorded
+// on channelID with the same configuration. Topology recovery uses them to skip
+// entities the application deleted or re-declared while the recovery was running.
+
+func (c *Connection) exchangeRecordMatches(channelID uint16, ec ExchangeConfig) bool {
+	c.topologyM.Lock()
+	defer c.topologyM.Unlock()
+	config, ok := c.topologyConfiguration[channelID]
+	if !ok {
+		return false
+	}
+	recorded, ok := config.Exchanges[ec.Name]
+	return ok && reflect.DeepEqual(recorded, ec)
+}
+
+func (c *Connection) queueRecordMatches(channelID uint16, qc QueueConfig) bool {
+	c.topologyM.Lock()
+	defer c.topologyM.Unlock()
+	config, ok := c.topologyConfiguration[channelID]
+	if !ok {
+		return false
+	}
+	recorded, ok := config.Queues[qc.ActualName]
+	return ok && reflect.DeepEqual(recorded, qc)
+}
+
+func (c *Connection) bindingRecordMatches(channelID uint16, bc BindingConfig) bool {
+	c.topologyM.Lock()
+	defer c.topologyM.Unlock()
+	config, ok := c.topologyConfiguration[channelID]
+	if !ok {
+		return false
+	}
+	for _, b := range config.Bindings {
+		if b.matches(bc) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Connection) exchangeBindingRecordMatches(channelID uint16, ebc ExchangeBindingConfig) bool {
+	c.topologyM.Lock()
+	defer c.topologyM.Unlock()
+	config, ok := c.topologyConfiguration[channelID]
+	if !ok {
+		return false
+	}
+	for _, eb := range config.ExchangeBindings {
+		if eb.matches(ebc) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Connection) recordQos(channelID uint16, qos QosConfig) {
 	c.topologyM.Lock()
 	defer c.topologyM.Unlock()
@@ -2479,6 +2535,10 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 			continue
 		}
 		for _, ec := range config.Exchanges {
+			if !c.exchangeRecordMatches(chID, ec) {
+				Logger.Printf("skipping recovery of exchange %s on channel %d: changed by the application during recovery", ec.Name, chID)
+				continue
+			}
 			if err := ch.exchangeDeclare(ec); err != nil {
 				Logger.Printf("failed to recover exchange %s on channel %d: %v", ec.Name, chID, err)
 				e := TopologyRecoveryEntity{EntityType: TopologyEntityExchange, EntityName: ec.Name, ChannelID: chID, Err: err}
@@ -2514,6 +2574,10 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 					continue
 				}
 				declaredQueues[qc.ActualName] = true
+			}
+			if !c.queueRecordMatches(chID, qc) {
+				Logger.Printf("skipping recovery of queue %s on channel %d: changed by the application during recovery", qc.ActualName, chID)
+				continue
 			}
 
 			q, err := ch.queueDeclare(qc)
@@ -2593,6 +2657,10 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 			continue
 		}
 		for _, b := range config.Bindings {
+			if !c.bindingRecordMatches(chID, b) {
+				Logger.Printf("skipping recovery of binding of queue %s to exchange %s on channel %d: changed by the application during recovery", b.Queue, b.Exchange, chID)
+				continue
+			}
 			if err := ch.queueBind(b); err != nil {
 				Logger.Printf("failed to recover binding of queue %s to exchange %s on channel %d: %v", b.Queue, b.Exchange, chID, err)
 				e := TopologyRecoveryEntity{EntityType: TopologyEntityQueueBinding, EntityName: b.Queue, SecondaryName: b.Exchange, RoutingKey: b.Key, ChannelID: chID, Err: err}
@@ -2611,6 +2679,10 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 			continue
 		}
 		for _, eb := range config.ExchangeBindings {
+			if !c.exchangeBindingRecordMatches(chID, eb) {
+				Logger.Printf("skipping recovery of exchange binding from %s to %s on channel %d: changed by the application during recovery", eb.Source, eb.Destination, chID)
+				continue
+			}
 			if err := ch.exchangeBind(eb); err != nil {
 				Logger.Printf("failed to recover exchange binding from %s to %s on channel %d: %v", eb.Source, eb.Destination, chID, err)
 				e := TopologyRecoveryEntity{EntityType: TopologyEntityExchangeBinding, EntityName: eb.Source, SecondaryName: eb.Destination, RoutingKey: eb.Key, ChannelID: chID, Err: err}
