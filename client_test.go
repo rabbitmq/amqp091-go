@@ -1585,3 +1585,63 @@ func TestConsumeEncodeErrorKeepsExistingConsumer(t *testing.T) {
 		})
 	}
 }
+
+func TestQosReplayKeepsQosSetDuringReplay(t *testing.T) {
+	rwc, srv := newSession(t)
+	defer rwc.Close()
+
+	replayed := make(chan struct{})
+	release := make(chan struct{})
+
+	go func() {
+		srv.connectionOpen()
+		srv.channelOpen(1)
+
+		srv.recv(1, &basicQos{})
+		srv.send(1, &basicQosOk{})
+
+		if qos := srv.recv(1, &basicQos{}).(*basicQos); qos.PrefetchCount != 1 {
+			t.Errorf("expected replayed prefetch count 1, got %d", qos.PrefetchCount)
+		}
+		close(replayed)
+		<-release
+		srv.send(1, &basicQosOk{})
+
+		srv.recv(0, &connectionClose{})
+		srv.send(0, &connectionCloseOk{})
+		srv.C.Close()
+	}()
+
+	cfg := defaultConfig()
+	cfg.Recovery = &Recovery{ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 1}}
+	c, err := Open(rwc, cfg)
+	if err != nil {
+		t.Fatalf("could not create connection: %v", err)
+	}
+	ch, err := c.Channel()
+	if err != nil {
+		t.Fatalf("could not open channel: %v", err)
+	}
+	if err := ch.Qos(1, 0, false); err != nil {
+		t.Fatalf("Qos error: %v", err)
+	}
+
+	replayErr := make(chan error, 1)
+	go func() { replayErr <- ch.setupChannelBasic() }()
+
+	<-replayed
+	// The application sets a new QoS while the replay waits for basic.qos-ok.
+	c.recordQos(ch.id, QosConfig{PrefetchCount: 50})
+	close(release)
+
+	if err := <-replayErr; err != nil {
+		t.Fatalf("setupChannelBasic error: %v", err)
+	}
+	if qos := c.getTopologyConfiguration(ch.id, false).Qos; qos == nil || qos.PrefetchCount != 50 {
+		t.Errorf("expected recorded prefetch count 50, got %+v", qos)
+	}
+
+	if err := c.Close(); err != nil {
+		t.Fatalf("could not close connection: %v", err)
+	}
+}

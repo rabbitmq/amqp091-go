@@ -2565,7 +2565,7 @@ func (ch *Channel) setupChannelBasic() error {
 	// Reset QoS if it was configured
 	config := ch.connection.getTopologyConfiguration(ch.id, false)
 	if config.Qos != nil {
-		if err = ch.Qos(int(config.Qos.PrefetchCount), int(config.Qos.PrefetchSize), config.Qos.Global); err != nil {
+		if err = ch.qos(*config.Qos); err != nil {
 			Logger.Printf("Channel %d recovery QoS error: %v", ch.id, err)
 			return err
 		}
