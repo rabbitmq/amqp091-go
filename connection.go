@@ -2479,7 +2479,7 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 			continue
 		}
 		for _, ec := range config.Exchanges {
-			if err := ch.ExchangeDeclare(ec.Name, ec.Kind, ec.Durable, ec.AutoDelete, ec.Internal, ec.NoWait, ec.Args); err != nil {
+			if err := ch.exchangeDeclare(ec); err != nil {
 				Logger.Printf("failed to recover exchange %s on channel %d: %v", ec.Name, chID, err)
 				e := TopologyRecoveryEntity{EntityType: TopologyEntityExchange, EntityName: ec.Name, ChannelID: chID, Err: err}
 				if cont, fatal := skipOrAbort(e); !cont {
@@ -2516,7 +2516,7 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 				declaredQueues[qc.ActualName] = true
 			}
 
-			q, err := ch.QueueDeclare(qc.DeclaredName, qc.Durable, qc.AutoDelete, qc.Exclusive, qc.NoWait, qc.Args)
+			q, err := ch.queueDeclare(qc)
 			if err != nil {
 				Logger.Printf("failed to recover queue %s on channel %d: %v", qc.ActualName, chID, err)
 				e := TopologyRecoveryEntity{EntityType: TopologyEntityQueue, EntityName: qc.ActualName, ChannelID: chID, Err: err}
@@ -2593,7 +2593,7 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 			continue
 		}
 		for _, b := range config.Bindings {
-			if err := ch.QueueBind(b.Queue, b.Key, b.Exchange, b.NoWait, b.Args); err != nil {
+			if err := ch.queueBind(b); err != nil {
 				Logger.Printf("failed to recover binding of queue %s to exchange %s on channel %d: %v", b.Queue, b.Exchange, chID, err)
 				e := TopologyRecoveryEntity{EntityType: TopologyEntityQueueBinding, EntityName: b.Queue, SecondaryName: b.Exchange, RoutingKey: b.Key, ChannelID: chID, Err: err}
 				if cont, fatal := skipOrAbort(e); !cont {
@@ -2611,7 +2611,7 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 			continue
 		}
 		for _, eb := range config.ExchangeBindings {
-			if err := ch.ExchangeBind(eb.Destination, eb.Key, eb.Source, eb.NoWait, eb.Args); err != nil {
+			if err := ch.exchangeBind(eb); err != nil {
 				Logger.Printf("failed to recover exchange binding from %s to %s on channel %d: %v", eb.Source, eb.Destination, chID, err)
 				e := TopologyRecoveryEntity{EntityType: TopologyEntityExchangeBinding, EntityName: eb.Source, SecondaryName: eb.Destination, RoutingKey: eb.Key, ChannelID: chID, Err: err}
 				if cont, fatal := skipOrAbort(e); !cont {
