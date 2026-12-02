@@ -2158,7 +2158,7 @@ func (c *Connection) recordBinding(channelID uint16, bc BindingConfig) {
 	config := c.channelTopology(channelID)
 
 	for _, b := range config.Bindings {
-		if b.Queue == bc.Queue && b.Exchange == bc.Exchange && b.Key == bc.Key && reflect.DeepEqual(b.Args, bc.Args) {
+		if b.matches(bc) {
 			return
 		}
 	}
@@ -2178,7 +2178,7 @@ func (c *Connection) removeBinding(bc BindingConfig) {
 		oldBindings := config.Bindings
 		active := config.Bindings[:0]
 		for _, b := range oldBindings {
-			if b.Queue != bc.Queue || b.Key != bc.Key || b.Exchange != bc.Exchange || !reflect.DeepEqual(b.Args, bc.Args) {
+			if !b.matches(bc) {
 				active = append(active, b)
 			}
 		}
@@ -2196,7 +2196,7 @@ func (c *Connection) recordExchangeBinding(channelID uint16, ebc ExchangeBinding
 	config := c.channelTopology(channelID)
 
 	for _, eb := range config.ExchangeBindings {
-		if eb.Source == ebc.Source && eb.Destination == ebc.Destination && eb.Key == ebc.Key && reflect.DeepEqual(eb.Args, ebc.Args) {
+		if eb.matches(ebc) {
 			return
 		}
 	}
@@ -2216,7 +2216,7 @@ func (c *Connection) removeExchangeBinding(ebc ExchangeBindingConfig) {
 		oldExchangeBindings := config.ExchangeBindings
 		active := config.ExchangeBindings[:0]
 		for _, eb := range oldExchangeBindings {
-			if eb.Destination != ebc.Destination || eb.Key != ebc.Key || eb.Source != ebc.Source || !reflect.DeepEqual(eb.Args, ebc.Args) {
+			if !eb.matches(ebc) {
 				active = append(active, eb)
 			}
 		}
@@ -2298,7 +2298,7 @@ func (c *Connection) getTopologyConfiguration(channelID uint16, global bool) Top
 		for _, b := range config.Bindings {
 			seen := false
 			for _, existing := range mergedBindings {
-				if existing.Queue == b.Queue && existing.Exchange == b.Exchange && existing.Key == b.Key && reflect.DeepEqual(existing.Args, b.Args) {
+				if existing.matches(b) {
 					seen = true
 					break
 				}
@@ -2310,7 +2310,7 @@ func (c *Connection) getTopologyConfiguration(channelID uint16, global bool) Top
 		for _, eb := range config.ExchangeBindings {
 			seen := false
 			for _, existing := range mergedExchangeBindings {
-				if existing.Source == eb.Source && existing.Destination == eb.Destination && existing.Key == eb.Key && reflect.DeepEqual(existing.Args, eb.Args) {
+				if existing.matches(eb) {
 					seen = true
 					break
 				}
