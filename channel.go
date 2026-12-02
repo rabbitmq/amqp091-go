@@ -169,6 +169,11 @@ type BindingConfig struct {
 	Args     Table
 }
 
+// matches reports whether b and o identify the same binding. NoWait is not part of the identity.
+func (b BindingConfig) matches(o BindingConfig) bool {
+	return b.Queue == o.Queue && b.Key == o.Key && b.Exchange == o.Exchange && reflect.DeepEqual(b.Args, o.Args)
+}
+
 // ExchangeBindingConfig holds Exchange Binding configuration settings for recovery.
 type ExchangeBindingConfig struct {
 	Destination string
@@ -176,6 +181,11 @@ type ExchangeBindingConfig struct {
 	Source      string
 	NoWait      bool
 	Args        Table
+}
+
+// matches reports whether eb and o identify the same exchange binding. NoWait is not part of the identity.
+func (eb ExchangeBindingConfig) matches(o ExchangeBindingConfig) bool {
+	return eb.Destination == o.Destination && eb.Key == o.Key && eb.Source == o.Source && reflect.DeepEqual(eb.Args, o.Args)
 }
 
 // TopologyConfiguration holds all tracked topology configurations for recovery.
