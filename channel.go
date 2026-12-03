@@ -101,6 +101,9 @@ type Channel struct {
 	confirms   *confirms
 	confirming atomic.Bool
 
+	// The last QoS accepted by the broker, replayed on recovery.
+	qosConfig atomic.Pointer[QosConfig]
+
 	// Selects on any errors from shutdown during RPC
 	errors chan *Error
 
@@ -1002,7 +1005,7 @@ func (ch *Channel) Qos(prefetchCount, prefetchSize int, global bool) error {
 	}
 	err := ch.qos(qos)
 	if err == nil && ch.connection.IsRecoveryEnabled() {
-		ch.connection.recordQos(ch.id, qos)
+		ch.qosConfig.Store(&qos)
 	}
 	return err
 }
@@ -2573,9 +2576,8 @@ func (ch *Channel) setupChannelBasic() error {
 	var err error
 
 	// Reset QoS if it was configured
-	config := ch.connection.getTopologyConfiguration(ch.id, false)
-	if config.Qos != nil {
-		if err = ch.qos(*config.Qos); err != nil {
+	if qos := ch.qosConfig.Load(); qos != nil {
+		if err = ch.qos(*qos); err != nil {
 			Logger.Printf("Channel %d recovery QoS error: %v", ch.id, err)
 			return err
 		}
@@ -2619,5 +2621,18 @@ func (ch *Channel) TopologyConfiguration(global bool) TopologyConfiguration {
 	if ch.connection == nil {
 		return *newTopologyConfiguration()
 	}
-	return ch.connection.getTopologyConfiguration(ch.id, global)
+	config := ch.connection.getTopologyConfiguration(ch.id, global)
+	config.Qos = ch.QosConfig()
+	return config
+}
+
+// QosConfig returns a copy of the QoS last set with Qos, or nil if none is
+// recorded. QoS is recorded only when recovery is enabled.
+func (ch *Channel) QosConfig() *QosConfig {
+	qos := ch.qosConfig.Load()
+	if qos == nil {
+		return nil
+	}
+	qosCopy := *qos
+	return &qosCopy
 }
