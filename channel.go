@@ -193,6 +193,9 @@ func (eb ExchangeBindingConfig) matches(o ExchangeBindingConfig) bool {
 
 // TopologyConfiguration holds all tracked topology configurations for recovery.
 type TopologyConfiguration struct {
+	// Deprecated: Use Channel.QosConfig instead. QoS is channel state, and this
+	// field will be removed in a future major release. Channel.TopologyConfiguration
+	// still sets it.
 	Qos              *QosConfig
 	Exchanges        map[string]ExchangeConfig
 	Queues           map[string]QueueConfig
