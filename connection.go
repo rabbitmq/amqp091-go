@@ -2283,12 +2283,6 @@ func (c *Connection) exchangeBindingRecordMatches(channelID uint16, ebc Exchange
 	return false
 }
 
-func (c *Connection) recordQos(channelID uint16, qos QosConfig) {
-	c.topologyM.Lock()
-	defer c.topologyM.Unlock()
-	c.channelTopology(channelID).Qos = &qos
-}
-
 func (c *Connection) removeChannelTopology(channelID uint16) {
 	c.topologyM.Lock()
 	defer c.topologyM.Unlock()
@@ -2303,7 +2297,6 @@ func (c *Connection) removeChannelTopology(channelID uint16) {
 // When global is true, entities from all channels are merged into a single connection-level
 // view — because AMQP topology (exchanges, queues, bindings) is scoped to the TCP connection,
 // not individual channels, the merged view is what must be recovered after a reconnect.
-// QoS is always channel-scoped and reflects only channelID's configuration in both modes.
 func (c *Connection) getTopologyConfiguration(channelID uint16, global bool) TopologyConfiguration {
 	c.topologyM.Lock()
 	defer c.topologyM.Unlock()
@@ -2317,17 +2310,7 @@ func (c *Connection) getTopologyConfiguration(channelID uint16, global bool) Top
 		if !ok {
 			return *newTopologyConfiguration()
 		}
-		return *config.Clone() // Clone already deep-copies Qos for this channel.
-	}
-
-	// QoS is per-channel; pin channelID's QoS onto the merged result.
-	var qos *QosConfig
-	if config, ok := c.topologyConfiguration[channelID]; ok && config.Qos != nil {
-		qos = &QosConfig{
-			PrefetchCount: config.Qos.PrefetchCount,
-			PrefetchSize:  config.Qos.PrefetchSize,
-			Global:        config.Qos.Global,
-		}
+		return *config.Clone()
 	}
 
 	// Merge entities from ALL channels into a single connection-level view.
@@ -2378,7 +2361,6 @@ func (c *Connection) getTopologyConfiguration(channelID uint16, global bool) Top
 	}
 
 	return TopologyConfiguration{
-		Qos:              qos,
 		Exchanges:        mergedExchanges,
 		Queues:           mergedQueues,
 		Bindings:         mergedBindings,
