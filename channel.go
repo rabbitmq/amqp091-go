@@ -101,7 +101,8 @@ type Channel struct {
 	confirms   *confirms
 	confirming atomic.Bool
 
-	// The last QoS accepted by the broker, replayed on recovery.
+	// The last QoS accepted by the broker, replayed on recovery. Recorded only
+	// when recovery is enabled.
 	qosConfig atomic.Pointer[QosConfig]
 
 	// Selects on any errors from shutdown during RPC
@@ -2630,7 +2631,8 @@ func (ch *Channel) TopologyConfiguration(global bool) TopologyConfiguration {
 }
 
 // QosConfig returns a copy of the QoS last set with Qos, or nil if none is
-// recorded. QoS is recorded only when recovery is enabled.
+// recorded. QoS is recorded only when recovery is enabled, so QosConfig always
+// returns nil when recovery is disabled.
 func (ch *Channel) QosConfig() *QosConfig {
 	qos := ch.qosConfig.Load()
 	if qos == nil {
