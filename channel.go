@@ -101,6 +101,10 @@ type Channel struct {
 	confirms   *confirms
 	confirming atomic.Bool
 
+	// The last QoS accepted by the broker, replayed on recovery. Recorded only
+	// when recovery is enabled.
+	qosConfig atomic.Pointer[QosConfig]
+
 	// Selects on any errors from shutdown during RPC
 	errors chan *Error
 
@@ -169,6 +173,11 @@ type BindingConfig struct {
 	Args     Table
 }
 
+// matches reports whether b and o identify the same binding. NoWait is not part of the identity.
+func (b BindingConfig) matches(o BindingConfig) bool {
+	return b.Queue == o.Queue && b.Key == o.Key && b.Exchange == o.Exchange && reflect.DeepEqual(b.Args, o.Args)
+}
+
 // ExchangeBindingConfig holds Exchange Binding configuration settings for recovery.
 type ExchangeBindingConfig struct {
 	Destination string
@@ -178,8 +187,16 @@ type ExchangeBindingConfig struct {
 	Args        Table
 }
 
+// matches reports whether eb and o identify the same exchange binding. NoWait is not part of the identity.
+func (eb ExchangeBindingConfig) matches(o ExchangeBindingConfig) bool {
+	return eb.Destination == o.Destination && eb.Key == o.Key && eb.Source == o.Source && reflect.DeepEqual(eb.Args, o.Args)
+}
+
 // TopologyConfiguration holds all tracked topology configurations for recovery.
 type TopologyConfiguration struct {
+	// Deprecated: Use Channel.QosConfig instead. QoS is channel state, and this
+	// field will be removed in a future major release. Channel.TopologyConfiguration
+	// still sets it.
 	Qos              *QosConfig
 	Exchanges        map[string]ExchangeConfig
 	Queues           map[string]QueueConfig
@@ -985,22 +1002,27 @@ func (ch *Channel) Qos(prefetchCount, prefetchSize int, global bool) error {
 	if err := ch.validateQos(prefetchCount, prefetchSize); err != nil {
 		return err
 	}
-	err := ch.call(
+	qos := QosConfig{
+		PrefetchCount: uint16(prefetchCount),
+		PrefetchSize:  uint32(prefetchSize),
+		Global:        global,
+	}
+	err := ch.qos(qos)
+	if err == nil && ch.connection.IsRecoveryEnabled() {
+		ch.qosConfig.Store(&qos)
+	}
+	return err
+}
+
+func (ch *Channel) qos(qos QosConfig) error {
+	return ch.call(
 		&basicQos{
-			PrefetchCount: uint16(prefetchCount),
-			PrefetchSize:  uint32(prefetchSize),
-			Global:        global,
+			PrefetchCount: qos.PrefetchCount,
+			PrefetchSize:  qos.PrefetchSize,
+			Global:        qos.Global,
 		},
 		&basicQosOk{},
 	)
-	if err == nil && ch.connection.IsRecoveryEnabled() {
-		ch.connection.recordQos(ch.id, QosConfig{
-			PrefetchCount: uint16(prefetchCount),
-			PrefetchSize:  uint32(prefetchSize),
-			Global:        global,
-		})
-	}
-	return err
 }
 
 func (ch *Channel) validateQos(prefetchCount, prefetchSize int) error {
@@ -1119,14 +1141,36 @@ func (ch *Channel) QueueDeclare(name string, durable, autoDelete, exclusive, noW
 		return Queue{}, err
 	}
 
+	qc := QueueConfig{
+		DeclaredName: name,
+		Durable:      durable,
+		AutoDelete:   autoDelete,
+		Exclusive:    exclusive,
+		NoWait:       noWait,
+		Args:         args,
+	}
+	q, err := ch.queueDeclare(qc)
+	if err != nil {
+		return Queue{}, err
+	}
+
+	if ch.connection.IsTopologyRecoveryEnabled() {
+		qc.ActualName = q.Name
+		ch.connection.recordQueue(ch.id, qc)
+	}
+
+	return q, nil
+}
+
+func (ch *Channel) queueDeclare(qc QueueConfig) (Queue, error) {
 	req := &queueDeclare{
-		Queue:      name,
+		Queue:      qc.DeclaredName,
 		Passive:    false,
-		Durable:    durable,
-		AutoDelete: autoDelete,
-		Exclusive:  exclusive,
-		NoWait:     noWait,
-		Arguments:  args,
+		Durable:    qc.Durable,
+		AutoDelete: qc.AutoDelete,
+		Exclusive:  qc.Exclusive,
+		NoWait:     qc.NoWait,
+		Arguments:  qc.Args,
 	}
 	res := &queueDeclareOk{}
 
@@ -1134,30 +1178,16 @@ func (ch *Channel) QueueDeclare(name string, durable, autoDelete, exclusive, noW
 		return Queue{}, err
 	}
 
-	actualName := name
+	actualName := qc.DeclaredName
 	if req.wait() {
 		actualName = res.Queue
 	}
 
-	q := Queue{
+	return Queue{
 		Name:      actualName,
 		Messages:  int(res.MessageCount),
 		Consumers: int(res.ConsumerCount),
-	}
-
-	if ch.connection.IsTopologyRecoveryEnabled() {
-		ch.connection.recordQueue(ch.id, QueueConfig{
-			DeclaredName: name,
-			ActualName:   actualName,
-			Durable:      durable,
-			AutoDelete:   autoDelete,
-			Exclusive:    exclusive,
-			NoWait:       noWait,
-			Args:         args,
-		})
-	}
-
-	return q, nil
+	}, nil
 }
 
 /*
@@ -1280,26 +1310,31 @@ func (ch *Channel) QueueBind(name, key, exchange string, noWait bool, args Table
 		return err
 	}
 
-	err := ch.call(
+	b := BindingConfig{
+		Queue:    name,
+		Key:      key,
+		Exchange: exchange,
+		NoWait:   noWait,
+		Args:     args,
+	}
+	err := ch.queueBind(b)
+	if err == nil && ch.connection.IsTopologyRecoveryEnabled() {
+		ch.connection.recordBinding(ch.id, b)
+	}
+	return err
+}
+
+func (ch *Channel) queueBind(b BindingConfig) error {
+	return ch.call(
 		&queueBind{
-			Queue:      name,
-			Exchange:   exchange,
-			RoutingKey: key,
-			NoWait:     noWait,
-			Arguments:  args,
+			Queue:      b.Queue,
+			Exchange:   b.Exchange,
+			RoutingKey: b.Key,
+			NoWait:     b.NoWait,
+			Arguments:  b.Args,
 		},
 		&queueBindOk{},
 	)
-	if err == nil && ch.connection.IsTopologyRecoveryEnabled() {
-		ch.connection.recordBinding(ch.id, BindingConfig{
-			Queue:    name,
-			Key:      key,
-			Exchange: exchange,
-			NoWait:   noWait,
-			Args:     args,
-		})
-	}
-	return err
 }
 
 /*
@@ -1685,31 +1720,36 @@ func (ch *Channel) ExchangeDeclare(name, kind string, durable, autoDelete, inter
 		return err
 	}
 
-	err := ch.call(
+	ec := ExchangeConfig{
+		Name:       name,
+		Kind:       kind,
+		Durable:    durable,
+		AutoDelete: autoDelete,
+		Internal:   internal,
+		NoWait:     noWait,
+		Args:       args,
+	}
+	err := ch.exchangeDeclare(ec)
+	if err == nil && ch.connection.IsTopologyRecoveryEnabled() {
+		ch.connection.recordExchange(ch.id, ec)
+	}
+	return err
+}
+
+func (ch *Channel) exchangeDeclare(ec ExchangeConfig) error {
+	return ch.call(
 		&exchangeDeclare{
-			Exchange:   name,
-			Type:       kind,
+			Exchange:   ec.Name,
+			Type:       ec.Kind,
 			Passive:    false,
-			Durable:    durable,
-			AutoDelete: autoDelete,
-			Internal:   internal,
-			NoWait:     noWait,
-			Arguments:  args,
+			Durable:    ec.Durable,
+			AutoDelete: ec.AutoDelete,
+			Internal:   ec.Internal,
+			NoWait:     ec.NoWait,
+			Arguments:  ec.Args,
 		},
 		&exchangeDeclareOk{},
 	)
-	if err == nil && ch.connection.IsTopologyRecoveryEnabled() {
-		ch.connection.recordExchange(ch.id, ExchangeConfig{
-			Name:       name,
-			Kind:       kind,
-			Durable:    durable,
-			AutoDelete: autoDelete,
-			Internal:   internal,
-			NoWait:     noWait,
-			Args:       args,
-		})
-	}
-	return err
 }
 
 /*
@@ -1804,26 +1844,31 @@ func (ch *Channel) ExchangeBind(destination, key, source string, noWait bool, ar
 		return err
 	}
 
-	err := ch.call(
+	eb := ExchangeBindingConfig{
+		Destination: destination,
+		Key:         key,
+		Source:      source,
+		NoWait:      noWait,
+		Args:        args,
+	}
+	err := ch.exchangeBind(eb)
+	if err == nil && ch.connection.IsTopologyRecoveryEnabled() {
+		ch.connection.recordExchangeBinding(ch.id, eb)
+	}
+	return err
+}
+
+func (ch *Channel) exchangeBind(eb ExchangeBindingConfig) error {
+	return ch.call(
 		&exchangeBind{
-			Destination: destination,
-			Source:      source,
-			RoutingKey:  key,
-			NoWait:      noWait,
-			Arguments:   args,
+			Destination: eb.Destination,
+			Source:      eb.Source,
+			RoutingKey:  eb.Key,
+			NoWait:      eb.NoWait,
+			Arguments:   eb.Args,
 		},
 		&exchangeBindOk{},
 	)
-	if err == nil && ch.connection.IsTopologyRecoveryEnabled() {
-		ch.connection.recordExchangeBinding(ch.id, ExchangeBindingConfig{
-			Destination: destination,
-			Key:         key,
-			Source:      source,
-			NoWait:      noWait,
-			Args:        args,
-		})
-	}
-	return err
 }
 
 /*
@@ -2157,7 +2202,7 @@ exception could occur if the server does not support this method.
 */
 func (ch *Channel) Confirm(noWait bool) error {
 	if err := ch.call(
-		&confirmSelect{Nowait: noWait},
+		&confirmSelect{NoWait: noWait},
 		&confirmSelectOk{},
 	); err != nil {
 		return err
@@ -2535,9 +2580,8 @@ func (ch *Channel) setupChannelBasic() error {
 	var err error
 
 	// Reset QoS if it was configured
-	config := ch.connection.getTopologyConfiguration(ch.id, false)
-	if config.Qos != nil {
-		if err = ch.Qos(int(config.Qos.PrefetchCount), int(config.Qos.PrefetchSize), config.Qos.Global); err != nil {
+	if qos := ch.qosConfig.Load(); qos != nil {
+		if err = ch.qos(*qos); err != nil {
 			Logger.Printf("Channel %d recovery QoS error: %v", ch.id, err)
 			return err
 		}
@@ -2581,5 +2625,19 @@ func (ch *Channel) TopologyConfiguration(global bool) TopologyConfiguration {
 	if ch.connection == nil {
 		return *newTopologyConfiguration()
 	}
-	return ch.connection.getTopologyConfiguration(ch.id, global)
+	config := ch.connection.getTopologyConfiguration(ch.id, global)
+	config.Qos = ch.QosConfig()
+	return config
+}
+
+// QosConfig returns a copy of the QoS last set with Qos, or nil if none is
+// recorded. QoS is recorded only when recovery is enabled, so QosConfig always
+// returns nil when recovery is disabled.
+func (ch *Channel) QosConfig() *QosConfig {
+	qos := ch.qosConfig.Load()
+	if qos == nil {
+		return nil
+	}
+	qosCopy := *qos
+	return &qosCopy
 }

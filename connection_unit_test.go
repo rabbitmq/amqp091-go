@@ -1599,44 +1599,50 @@ func TestGetTopologyConfigurationGlobalDeduplicatesBindings(t *testing.T) {
 	}
 }
 
-func TestGetTopologyConfigurationQoSIsChannelScoped(t *testing.T) {
+func TestTopologyConfigurationReturnsChannelQoS(t *testing.T) {
 	conn := &Connection{
 		topologyConfiguration: make(map[uint16]*TopologyConfiguration),
 	}
+	ch := &Channel{connection: conn, id: 1}
+	ch.qosConfig.Store(&QosConfig{PrefetchCount: 10})
 
-	conn.topologyConfiguration[1] = newTopologyConfiguration()
-	conn.topologyConfiguration[1].Qos = &QosConfig{PrefetchCount: 10}
-	conn.topologyConfiguration[2] = newTopologyConfiguration()
-	conn.topologyConfiguration[2].Qos = &QosConfig{PrefetchCount: 20}
-
-	// Channel-local: should return channel 1's QoS.
-	local := conn.getTopologyConfiguration(1, false)
-	if local.Qos == nil || local.Qos.PrefetchCount != 10 {
-		t.Errorf("expected channel 1 QoS prefetch=10, got %+v", local.Qos)
+	for _, global := range []bool{false, true} {
+		if qos := ch.TopologyConfiguration(global).Qos; qos == nil || qos.PrefetchCount != 10 {
+			t.Errorf("global=%v: expected QoS prefetch=10, got %+v", global, qos)
+		}
 	}
 
-	// Global merge should still return channel 1's QoS, not channel 2's.
-	global := conn.getTopologyConfiguration(1, true)
-	if global.Qos == nil || global.Qos.PrefetchCount != 10 {
-		t.Errorf("expected global view to carry channel 1 QoS prefetch=10, got %+v", global.Qos)
-	}
-
-	// Global merge for channel 2 should return channel 2's QoS.
-	global2 := conn.getTopologyConfiguration(2, true)
-	if global2.Qos == nil || global2.Qos.PrefetchCount != 20 {
-		t.Errorf("expected global view to carry channel 2 QoS prefetch=20, got %+v", global2.Qos)
+	ch.TopologyConfiguration(false).Qos.PrefetchCount = 99
+	if got := ch.QosConfig().PrefetchCount; got != 10 {
+		t.Errorf("modifying the returned QoS changed the channel's QoS to %d", got)
 	}
 }
 
-func TestGetTopologyConfigurationQoSMissingChannel(t *testing.T) {
+func TestTopologyConfigurationQoSNotSet(t *testing.T) {
 	conn := &Connection{
 		topologyConfiguration: make(map[uint16]*TopologyConfiguration),
 	}
-	conn.topologyConfiguration[1] = newTopologyConfiguration()
-	// No QoS set on channel 1; requesting channel 99 (absent).
-	config := conn.getTopologyConfiguration(99, false)
-	if config.Qos != nil {
-		t.Errorf("expected nil QoS for absent channel, got %+v", config.Qos)
+	ch := &Channel{connection: conn, id: 1}
+	if qos := ch.TopologyConfiguration(false).Qos; qos != nil {
+		t.Errorf("expected nil QoS for a channel without Qos, got %+v", qos)
+	}
+}
+
+func TestQosConfigReturnsCopy(t *testing.T) {
+	ch := &Channel{}
+	if qos := ch.QosConfig(); qos != nil {
+		t.Errorf("expected nil QoS for a channel without Qos, got %+v", qos)
+	}
+
+	ch.qosConfig.Store(&QosConfig{PrefetchCount: 10})
+	qos := ch.QosConfig()
+	if qos == nil || qos.PrefetchCount != 10 {
+		t.Fatalf("expected QoS prefetch=10, got %+v", qos)
+	}
+
+	qos.PrefetchCount = 99
+	if got := ch.QosConfig().PrefetchCount; got != 10 {
+		t.Errorf("modifying the returned QoS changed the channel's QoS to %d", got)
 	}
 }
 
