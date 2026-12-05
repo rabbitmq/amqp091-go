@@ -962,6 +962,45 @@ func TestTLSConfigFromURIWithCACertAndClientCerts(t *testing.T) {
 	}
 }
 
+func TestDialConfigDoesNotMutateCallerProvidedTLSClientConfig(t *testing.T) {
+	errDial := errors.New("dial refused")
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+	config := Config{
+		TLSClientConfig: tlsConfig,
+		Dial: func(network, addr string) (net.Conn, error) {
+			return nil, errDial
+		},
+	}
+
+	if _, err := DialConfig("amqps://first.example.com/", config); !errors.Is(err, errDial) {
+		t.Fatalf("expected the dial error, got: %v", err)
+	}
+
+	if tlsConfig.ServerName != "" {
+		t.Fatalf("DialConfig set ServerName on the caller-owned tls.Config: %q", tlsConfig.ServerName)
+	}
+}
+
+func TestDialConfigDoesNotMutateCallerProvidedRecovery(t *testing.T) {
+	recovery := &Recovery{}
+	config := Config{
+		Recovery: recovery,
+		Dial: func(network, addr string) (net.Conn, error) {
+			client, server := net.Pipe()
+			_ = server.Close()
+			return client, nil
+		},
+	}
+
+	if _, err := DialConfig("amqp://localhost/", config); err == nil {
+		t.Fatal("expected the handshake to fail on a closed pipe")
+	}
+
+	if recovery.ReconnectionConfig != nil || recovery.ConnectionRecovery != nil || recovery.TopologyRecovery != nil {
+		t.Fatalf("DialConfig filled in defaults on the caller-owned Recovery: %+v", *recovery)
+	}
+}
+
 const (
 	testQueue1             = "test-queue-1"
 	testQueue2             = "test-queue-2"
@@ -1562,44 +1601,50 @@ func TestGetTopologyConfigurationGlobalDeduplicatesBindings(t *testing.T) {
 	}
 }
 
-func TestGetTopologyConfigurationQoSIsChannelScoped(t *testing.T) {
+func TestTopologyConfigurationReturnsChannelQoS(t *testing.T) {
 	conn := &Connection{
 		topologyConfiguration: make(map[uint16]*TopologyConfiguration),
 	}
+	ch := &Channel{connection: conn, id: 1}
+	ch.qosConfig.Store(&QosConfig{PrefetchCount: 10})
 
-	conn.topologyConfiguration[1] = newTopologyConfiguration()
-	conn.topologyConfiguration[1].Qos = &QosConfig{PrefetchCount: 10}
-	conn.topologyConfiguration[2] = newTopologyConfiguration()
-	conn.topologyConfiguration[2].Qos = &QosConfig{PrefetchCount: 20}
-
-	// Channel-local: should return channel 1's QoS.
-	local := conn.getTopologyConfiguration(1, false)
-	if local.Qos == nil || local.Qos.PrefetchCount != 10 {
-		t.Errorf("expected channel 1 QoS prefetch=10, got %+v", local.Qos)
+	for _, global := range []bool{false, true} {
+		if qos := ch.TopologyConfiguration(global).Qos; qos == nil || qos.PrefetchCount != 10 {
+			t.Errorf("global=%v: expected QoS prefetch=10, got %+v", global, qos)
+		}
 	}
 
-	// Global merge should still return channel 1's QoS, not channel 2's.
-	global := conn.getTopologyConfiguration(1, true)
-	if global.Qos == nil || global.Qos.PrefetchCount != 10 {
-		t.Errorf("expected global view to carry channel 1 QoS prefetch=10, got %+v", global.Qos)
-	}
-
-	// Global merge for channel 2 should return channel 2's QoS.
-	global2 := conn.getTopologyConfiguration(2, true)
-	if global2.Qos == nil || global2.Qos.PrefetchCount != 20 {
-		t.Errorf("expected global view to carry channel 2 QoS prefetch=20, got %+v", global2.Qos)
+	ch.TopologyConfiguration(false).Qos.PrefetchCount = 99
+	if got := ch.QosConfig().PrefetchCount; got != 10 {
+		t.Errorf("modifying the returned QoS changed the channel's QoS to %d", got)
 	}
 }
 
-func TestGetTopologyConfigurationQoSMissingChannel(t *testing.T) {
+func TestTopologyConfigurationQoSNotSet(t *testing.T) {
 	conn := &Connection{
 		topologyConfiguration: make(map[uint16]*TopologyConfiguration),
 	}
-	conn.topologyConfiguration[1] = newTopologyConfiguration()
-	// No QoS set on channel 1; requesting channel 99 (absent).
-	config := conn.getTopologyConfiguration(99, false)
-	if config.Qos != nil {
-		t.Errorf("expected nil QoS for absent channel, got %+v", config.Qos)
+	ch := &Channel{connection: conn, id: 1}
+	if qos := ch.TopologyConfiguration(false).Qos; qos != nil {
+		t.Errorf("expected nil QoS for a channel without Qos, got %+v", qos)
+	}
+}
+
+func TestQosConfigReturnsCopy(t *testing.T) {
+	ch := &Channel{}
+	if qos := ch.QosConfig(); qos != nil {
+		t.Errorf("expected nil QoS for a channel without Qos, got %+v", qos)
+	}
+
+	ch.qosConfig.Store(&QosConfig{PrefetchCount: 10})
+	qos := ch.QosConfig()
+	if qos == nil || qos.PrefetchCount != 10 {
+		t.Fatalf("expected QoS prefetch=10, got %+v", qos)
+	}
+
+	qos.PrefetchCount = 99
+	if got := ch.QosConfig().PrefetchCount; got != 10 {
+		t.Errorf("modifying the returned QoS changed the channel's QoS to %d", got)
 	}
 }
 
@@ -1832,23 +1877,40 @@ func TestConnectionCallPrefersShutdownReasonOverClosedRPC(t *testing.T) {
 // TestDialTLSConfigFailureDoesNotDial verifies that an error building the TLS
 // config from the URI is returned before any TCP connection is opened.
 func TestDialTLSConfigFailureDoesNotDial(t *testing.T) {
-	missing := filepath.Join(t.TempDir(), "missing.pem")
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "missing.pem")
+	empty := filepath.Join(dir, "empty.pem")
+	garbage := filepath.Join(dir, "garbage.pem")
+	for path, content := range map[string]string{empty: "", garbage: "not a certificate"} {
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatalf("failed to write %s: %v", path, err)
+		}
+	}
 
-	for name, query := range map[string]string{
-		"cacertfile":     "cacertfile=" + url.QueryEscape(missing),
-		"client-keypair": "certfile=" + url.QueryEscape(missing) + "&keyfile=" + url.QueryEscape(missing),
+	for name, tc := range map[string]struct {
+		query   string
+		path    string
+		pathErr bool
+	}{
+		"cacertfile-missing": {"cacertfile=" + url.QueryEscape(missing), missing, true},
+		"cacertfile-empty":   {"cacertfile=" + url.QueryEscape(empty), empty, false},
+		"cacertfile-garbage": {"cacertfile=" + url.QueryEscape(garbage), garbage, false},
+		"client-keypair":     {"certfile=" + url.QueryEscape(missing) + "&keyfile=" + url.QueryEscape(missing), missing, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dialed := false
-			_, err := DialConfig("amqps://127.0.0.1:5671/?"+query, Config{
+			_, err := DialConfig("amqps://127.0.0.1:5671/?"+tc.query, Config{
 				Dial: func(network, addr string) (net.Conn, error) {
 					dialed = true
 					return nil, errors.New("unexpected dial")
 				},
 			})
+			if err == nil || !strings.Contains(err.Error(), tc.path) {
+				t.Fatalf("expected an error naming %s, got %v", tc.path, err)
+			}
 			var pathErr *os.PathError
-			if !errors.As(err, &pathErr) || pathErr.Path != missing {
-				t.Fatalf("expected error for %s, got %v", missing, err)
+			if tc.pathErr && (!errors.As(err, &pathErr) || pathErr.Path != tc.path) {
+				t.Fatalf("expected *os.PathError for %s, got %v", tc.path, err)
 			}
 			if dialed {
 				t.Fatal("dialer was called although TLS configuration failed")

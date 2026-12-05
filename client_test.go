@@ -453,6 +453,37 @@ func TestOpenDoesNotMutateCallerProvidedSASLCredentials(t *testing.T) {
 	}
 }
 
+func TestOpenDoesNotMutateCallerProvidedProperties(t *testing.T) {
+	properties := Table{"connection_name": "shared"}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		rwc, srv := newSession(t)
+		t.Cleanup(func() { _ = rwc.Close() })
+		go srv.connectionOpen()
+
+		config := defaultConfig()
+		config.Properties = properties
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := Open(rwc, config); err != nil {
+				t.Errorf("could not create connection: %s", err)
+				return
+			}
+			if _, ok := srv.start.ClientProperties["capabilities"]; !ok {
+				t.Errorf("expected the client capabilities to be sent, got: %+v", srv.start.ClientProperties)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if len(properties) != 1 {
+		t.Fatalf("Open changed the caller-owned Config.Properties: %+v", properties)
+	}
+}
+
 // TestOpenCapturesOriginalSASLClone is a follow-up to the fix for
 // https://github.com/rabbitmq/amqp091-go/issues/387: Open must retain an
 // independent clone of the caller-provided Config.SASL candidates so
@@ -806,6 +837,62 @@ func TestConfirmMultipleOrdersDeliveryTags(t *testing.T) {
 		if ack := <-confirm; tag != ack.DeliveryTag {
 			t.Fatalf("failed ack, expected ack#%d to be %d, got %d", i, tag, ack.DeliveryTag)
 		}
+	}
+}
+
+func TestConfirmNoWaitDoesNotWaitForReply(t *testing.T) {
+	rwc, srv := newSession(t)
+	defer rwc.Close()
+
+	selected := make(chan confirmSelect, 1)
+	go func() {
+		srv.connectionOpen()
+		srv.channelOpen(1)
+
+		var m confirmSelect
+		srv.recv(1, &m)
+		selected <- m
+
+		srv.recv(1, &basicPublish{})
+	}()
+
+	c, err := Open(rwc, defaultConfig())
+	if err != nil {
+		t.Fatalf("could not create connection: %v (%s)", c, err)
+	}
+
+	ch, err := c.Channel()
+	if err != nil {
+		t.Fatalf("could not open channel: %v (%s)", ch, err)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- ch.Confirm(true) }()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("channel error setting confirm mode: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Confirm(true) waited for confirm.select-ok")
+	}
+
+	select {
+	case m := <-selected:
+		if !m.NoWait {
+			t.Fatal("expected confirm.select with no-wait set")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("server did not receive confirm.select")
+	}
+
+	dc, err := ch.PublishWithDeferredConfirmWithContext(context.TODO(), "", "q", false, false, Publishing{Body: []byte("pub")})
+	if err != nil {
+		t.Fatalf("failed to publish: %v", err)
+	}
+	if dc == nil || dc.DeliveryTag != 1 {
+		t.Fatalf("expected a deferred confirmation with delivery tag 1, got %+v", dc)
 	}
 }
 
@@ -1496,6 +1583,293 @@ func TestConsumeEncodeErrorKeepsExistingConsumer(t *testing.T) {
 				t.Fatalf("expected the recorded consumer config for queue q, got: %+v (found: %v)", config, found)
 			}
 		})
+	}
+}
+
+func TestQosReplayKeepsQosSetDuringReplay(t *testing.T) {
+	rwc, srv := newSession(t)
+	defer rwc.Close()
+
+	appSent := make(chan struct{})
+	firstReturned := make(chan struct{})
+
+	go func() {
+		srv.connectionOpen()
+		srv.channelOpen(1)
+
+		srv.recv(1, &basicQos{})
+		srv.send(1, &basicQosOk{})
+
+		if qos := srv.recv(1, &basicQos{}).(*basicQos); qos.PrefetchCount != 50 {
+			t.Errorf("expected application prefetch count 50, got %d", qos.PrefetchCount)
+		}
+		close(appSent)
+		if qos := srv.recv(1, &basicQos{}).(*basicQos); qos.PrefetchCount != 1 {
+			t.Errorf("expected replayed prefetch count 1, got %d", qos.PrefetchCount)
+		}
+		srv.send(1, &basicQosOk{})
+		<-firstReturned
+		srv.send(1, &basicQosOk{})
+
+		srv.recv(0, &connectionClose{})
+		srv.send(0, &connectionCloseOk{})
+		srv.C.Close()
+	}()
+
+	cfg := defaultConfig()
+	cfg.Recovery = &Recovery{ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 1}}
+	c, err := Open(rwc, cfg)
+	if err != nil {
+		t.Fatalf("could not create connection: %v", err)
+	}
+	ch, err := c.Channel()
+	if err != nil {
+		t.Fatalf("could not open channel: %v", err)
+	}
+	if err := ch.Qos(1, 0, false); err != nil {
+		t.Fatalf("Qos error: %v", err)
+	}
+
+	// The application's Qos is in flight when the replay starts. Both calls
+	// wait on ch.rpc, so either one can take the first basic.qos-ok.
+	errs := make(chan error, 2)
+	go func() { errs <- ch.Qos(50, 0, false) }()
+	<-appSent
+	go func() { errs <- ch.setupChannelBasic() }()
+
+	if err := <-errs; err != nil {
+		t.Fatalf("Qos or setupChannelBasic error: %v", err)
+	}
+	close(firstReturned)
+	if err := <-errs; err != nil {
+		t.Fatalf("Qos or setupChannelBasic error: %v", err)
+	}
+
+	qos := ch.QosConfig()
+	if qos == nil {
+		t.Fatalf("expected recorded QoS, got nil")
+	}
+	if qos.PrefetchCount != 50 {
+		t.Errorf("expected recorded prefetch count 50, got %d", qos.PrefetchCount)
+	}
+
+	if err := c.Close(); err != nil {
+		t.Fatalf("could not close connection: %v", err)
+	}
+}
+
+func TestTopologyReplayKeepsRecordsRemovedDuringReplay(t *testing.T) {
+	rwc, srv := newSession(t)
+	defer rwc.Close()
+
+	held := make(chan struct{})
+	release := make(chan struct{})
+
+	exchange := ExchangeConfig{Name: "ex", Kind: "direct"}
+	queue := QueueConfig{DeclaredName: "q", ActualName: "q"}
+	binding := BindingConfig{Queue: "q2", Key: "k", Exchange: "amq.direct"}
+	exchangeBinding := ExchangeBindingConfig{Destination: "amq.topic", Key: "k", Source: "amq.fanout"}
+
+	go func() {
+		srv.connectionOpen()
+		srv.channelOpen(1)
+
+		srv.recv(1, &exchangeDeclare{})
+		srv.send(1, &exchangeDeclareOk{})
+		srv.recv(1, &queueDeclare{})
+		srv.send(1, &queueDeclareOk{Queue: queue.ActualName})
+		srv.recv(1, &queueBind{})
+		srv.send(1, &queueBindOk{})
+		srv.recv(1, &exchangeBind{})
+		srv.send(1, &exchangeBindOk{})
+
+		// Hold each replayed method until the test has removed its record.
+		for _, m := range []struct{ req, res message }{
+			{&exchangeDeclare{}, &exchangeDeclareOk{}},
+			{&queueDeclare{}, &queueDeclareOk{Queue: queue.ActualName}},
+			{&queueBind{}, &queueBindOk{}},
+			{&exchangeBind{}, &exchangeBindOk{}},
+		} {
+			srv.recv(1, m.req)
+			held <- struct{}{}
+			<-release
+			srv.send(1, m.res)
+		}
+
+		srv.recv(0, &connectionClose{})
+		srv.send(0, &connectionCloseOk{})
+		srv.C.Close()
+	}()
+
+	cfg := defaultConfig()
+	cfg.Recovery = &Recovery{
+		ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 1},
+		TopologyRecovery:   &DefaultTopologyRecovery{},
+	}
+	c, err := Open(rwc, cfg)
+	if err != nil {
+		t.Fatalf("could not create connection: %v", err)
+	}
+	ch, err := c.Channel()
+	if err != nil {
+		t.Fatalf("could not open channel: %v", err)
+	}
+	if err := ch.ExchangeDeclare(exchange.Name, exchange.Kind, false, false, false, false, nil); err != nil {
+		t.Fatalf("ExchangeDeclare error: %v", err)
+	}
+	if _, err := ch.QueueDeclare(queue.DeclaredName, false, false, false, false, nil); err != nil {
+		t.Fatalf("QueueDeclare error: %v", err)
+	}
+	if err := ch.QueueBind(binding.Queue, binding.Key, binding.Exchange, false, nil); err != nil {
+		t.Fatalf("QueueBind error: %v", err)
+	}
+	if err := ch.ExchangeBind(exchangeBinding.Destination, exchangeBinding.Key, exchangeBinding.Source, false, nil); err != nil {
+		t.Fatalf("ExchangeBind error: %v", err)
+	}
+
+	replayErr := make(chan error, 1)
+	go func() {
+		_, err := c.recoverConnectionTopology([]*Channel{ch})
+		replayErr <- err
+	}()
+
+	// The application deletes each entity while its replay waits for the reply.
+	for _, remove := range []func(){
+		func() { c.removeExchange(exchange.Name) },
+		func() { c.removeQueue(queue.ActualName) },
+		func() { c.removeBinding(binding) },
+		func() { c.removeExchangeBinding(exchangeBinding) },
+	} {
+		<-held
+		remove()
+		release <- struct{}{}
+	}
+
+	if err := <-replayErr; err != nil {
+		t.Fatalf("recoverConnectionTopology error: %v", err)
+	}
+	if config := c.getTopologyConfiguration(ch.id, false); !isEmptyTopology(config) {
+		t.Errorf("expected removed entities to stay removed, got %+v", config)
+	}
+
+	if err := c.Close(); err != nil {
+		t.Fatalf("could not close connection: %v", err)
+	}
+}
+
+func TestTopologyReplaySkipsRecordsChangedBeforeReplay(t *testing.T) {
+	rwc, srv := newSession(t)
+	defer rwc.Close()
+
+	held := make(chan string)
+	release := make(chan struct{})
+
+	exchanges := []ExchangeConfig{{Name: "ex1", Kind: "direct"}, {Name: "ex2", Kind: "direct"}}
+	removedQueue := QueueConfig{DeclaredName: "q1", ActualName: "q1"}
+	changedQueue := QueueConfig{DeclaredName: "q2", ActualName: "q2"}
+	binding := BindingConfig{Queue: "q3", Key: "k", Exchange: "amq.direct"}
+	exchangeBinding := ExchangeBindingConfig{Destination: "amq.topic", Key: "k", Source: "amq.fanout"}
+
+	go func() {
+		// A failed expectation ends this goroutine, so close the pipe to fail the replay instead of hanging it.
+		defer srv.C.Close()
+
+		srv.connectionOpen()
+		srv.channelOpen(1)
+
+		for range exchanges {
+			srv.recv(1, &exchangeDeclare{})
+			srv.send(1, &exchangeDeclareOk{})
+		}
+		for _, qc := range []QueueConfig{removedQueue, changedQueue} {
+			srv.recv(1, &queueDeclare{})
+			srv.send(1, &queueDeclareOk{Queue: qc.ActualName})
+		}
+		srv.recv(1, &queueBind{})
+		srv.send(1, &queueBindOk{})
+		srv.recv(1, &exchangeBind{})
+		srv.send(1, &exchangeBindOk{})
+
+		// Hold the first replayed exchange while the test changes the records.
+		held <- srv.recv(1, &exchangeDeclare{}).(*exchangeDeclare).Exchange
+		<-release
+		srv.send(1, &exchangeDeclareOk{})
+
+		// Every other entity must be skipped, so the next frame is the close.
+		srv.recv(0, &connectionClose{})
+		srv.send(0, &connectionCloseOk{})
+	}()
+
+	cfg := defaultConfig()
+	cfg.Recovery = &Recovery{
+		ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 1},
+		TopologyRecovery:   &DefaultTopologyRecovery{},
+	}
+	c, err := Open(rwc, cfg)
+	if err != nil {
+		t.Fatalf("could not create connection: %v", err)
+	}
+	ch, err := c.Channel()
+	if err != nil {
+		t.Fatalf("could not open channel: %v", err)
+	}
+	for _, ec := range exchanges {
+		if err := ch.ExchangeDeclare(ec.Name, ec.Kind, false, false, false, false, nil); err != nil {
+			t.Fatalf("ExchangeDeclare error: %v", err)
+		}
+	}
+	for _, qc := range []QueueConfig{removedQueue, changedQueue} {
+		if _, err := ch.QueueDeclare(qc.DeclaredName, false, false, false, false, nil); err != nil {
+			t.Fatalf("QueueDeclare error: %v", err)
+		}
+	}
+	if err := ch.QueueBind(binding.Queue, binding.Key, binding.Exchange, false, nil); err != nil {
+		t.Fatalf("QueueBind error: %v", err)
+	}
+	if err := ch.ExchangeBind(exchangeBinding.Destination, exchangeBinding.Key, exchangeBinding.Source, false, nil); err != nil {
+		t.Fatalf("ExchangeBind error: %v", err)
+	}
+
+	replayErr := make(chan error, 1)
+	go func() {
+		skipped, err := c.recoverConnectionTopology([]*Channel{ch})
+		if len(skipped) > 0 {
+			t.Errorf("expected no skipped entities, got %v", skipped)
+		}
+		replayErr <- err
+	}()
+
+	replayedExchange := <-held
+	removedExchange := exchanges[0].Name
+	if replayedExchange == removedExchange {
+		removedExchange = exchanges[1].Name
+	}
+	// The application deletes or re-declares the entities the replay has not reached yet.
+	c.removeExchange(removedExchange)
+	c.removeQueue(removedQueue.ActualName)
+	redeclared := changedQueue
+	redeclared.Durable = true
+	c.recordQueue(ch.id, redeclared)
+	c.removeBinding(binding)
+	c.removeExchangeBinding(exchangeBinding)
+	close(release)
+
+	if err := <-replayErr; err != nil {
+		t.Fatalf("recoverConnectionTopology error: %v", err)
+	}
+	config := c.getTopologyConfiguration(ch.id, false)
+	if _, ok := config.Exchanges[replayedExchange]; !ok || len(config.Exchanges) != 1 {
+		t.Errorf("expected only exchange %q to stay recorded, got %+v", replayedExchange, config.Exchanges)
+	}
+	if len(config.Queues) != 1 || !reflect.DeepEqual(config.Queues[redeclared.ActualName], redeclared) {
+		t.Errorf("expected only the re-declared queue %+v to stay recorded, got %+v", redeclared, config.Queues)
+	}
+	if len(config.Bindings) != 0 || len(config.ExchangeBindings) != 0 {
+		t.Errorf("expected removed bindings to stay removed, got %+v and %+v", config.Bindings, config.ExchangeBindings)
+	}
+
+	if err := c.Close(); err != nil {
+		t.Fatalf("could not close connection: %v", err)
 	}
 }
 
