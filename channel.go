@@ -271,12 +271,21 @@ func (ch *Channel) shutdown(e *Error) {
 	ch.setClosed()
 
 	ch.destructorM.Lock()
+	defer ch.destructorM.Unlock()
+
 	if ch.destructed {
-		ch.destructorM.Unlock()
+		// An earlier shutdown with an error kept the resources open for recovery.
+		// Release them once a shutdown is terminal.
+		if e == nil || !ch.connection.IsRecoveryEnabled() {
+			ch.m.Lock()
+			defer ch.m.Unlock()
+			ch.notifyM.Lock()
+			defer ch.notifyM.Unlock()
+			ch.closeResources(channelShutdownError(e))
+		}
 		return
 	}
 	ch.destructed = true
-	defer ch.destructorM.Unlock()
 
 	ch.m.Lock()
 	defer ch.m.Unlock()
@@ -330,12 +339,16 @@ func (ch *Channel) shutdown(e *Error) {
 	close(ch.close)
 
 	if e == nil || !ch.connection.IsRecoveryEnabled() {
-		var err error
-		if e != nil {
-			err = fmt.Errorf("channel shutdown error: %w", e) // errors.As(err, &target) still unwraps to *Error
-		}
-		ch.closeResources(err)
+		ch.closeResources(channelShutdownError(e))
 	}
+}
+
+func channelShutdownError(e *Error) error {
+	if e == nil {
+		return nil
+	}
+	// errors.As(err, &target) still unwraps to *Error.
+	return fmt.Errorf("channel shutdown error: %w", e)
 }
 
 // send calls Channel.sendOpen() during normal operation.

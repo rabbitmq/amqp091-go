@@ -241,6 +241,10 @@ type Connection struct {
 	lifeCycle    *lifeCycle // The current state of the connection.
 
 	recoveryCancels []chan struct{} // listeners for connection recovery cancellation
+
+	// reconnectCancel is the recovery cancellation listener of the in-flight
+	// Reconnect(), or nil. Protected by m.
+	reconnectCancel chan struct{}
 }
 
 type readDeadliner interface {
@@ -577,6 +581,18 @@ func (c *Connection) NotifyRecoveryCancel(receiver chan struct{}) chan struct{} 
 	return receiver
 }
 
+func (c *Connection) setReconnectCancelListener(listener chan struct{}) {
+	c.m.Lock()
+	defer c.m.Unlock()
+	c.reconnectCancel = listener
+}
+
+func (c *Connection) reconnectCancelListener() chan struct{} {
+	c.m.Lock()
+	defer c.m.Unlock()
+	return c.reconnectCancel
+}
+
 // closeRecovery stops any active connection recovery process by notifying
 // and closing all recovery cancellation listeners.
 func (c *Connection) closeRecovery() {
@@ -621,19 +637,21 @@ func (c *Connection) NotifyBlocked(receiver chan Blocking) chan Blocking {
 // was already closed. On success, the caller must defer the returned unlock
 // func to release c.reconnecting.
 func (c *Connection) beginClose() (unlock func(), err error) {
-	c.closeRecovery() // Stop any active recovery process
-
 	// Mark close-intent before racing for c.reconnecting below. If Reconnect()
 	// hasn't started yet (e.g. it hasn't reached c.reconnecting.Lock() and so
-	// closeRecovery() above found no cancel channel to close), it has no other
+	// closeRecovery() below finds no cancel channel to close), it has no other
 	// way to learn a close was requested. Reconnect() re-checks closeInit
 	// immediately after acquiring c.reconnecting, so setting this first
 	// guarantees it aborts instead of resurrecting the connection after this
-	// call has already returned ErrClosed to the caller.
+	// call has already returned ErrClosed to the caller. Setting it before
+	// closeRecovery() also means a listener registered after closeRecovery()
+	// always sees closeInit.
 	c.closeM.Lock()
 	initiated := !c.closeInit
 	c.closeInit = true
 	c.closeM.Unlock()
+
+	c.closeRecovery() // Stop any active recovery process
 
 	if !initiated {
 		return nil, ErrClosed
@@ -1717,6 +1735,8 @@ func (c *Connection) Reconnect() (err error) {
 	c.lifeCycle.SetState(StateReconnecting, nil)
 
 	cancelCh := c.NotifyRecoveryCancel(make(chan struct{}))
+	c.setReconnectCancelListener(cancelCh)
+	defer c.setReconnectCancelListener(nil)
 
 	for i := 0; i < c.MaxRetryCount(); i++ {
 		Logger.Printf("Connection recovery attempt %d of %d", i+1, c.MaxRetryCount())
@@ -2519,13 +2539,39 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 
 	var skipped []TopologyRecoveryEntity
 	cb := c.Config.Recovery.OnTopologyEntityError
+	cancelCh := c.reconnectCancelListener()
 
 	// skipOrAbort calls cb with the connection and entity error. If cb returns true
 	// (or is nil, matching DefaultOnTopologyEntityError behaviour) the entity is
 	// appended to skipped and the caller continues the loop. If cb returns false
 	// the entity error is returned as a fatal error, aborting topology recovery.
+	//
+	// cb runs on its own goroutine because Close() waits for a connection-level
+	// recovery to release c.reconnecting. A Close() from cb, or one that cb
+	// blocks, cancels the wait via cancelCh instead of deadlocking, and recovery
+	// aborts. cancelCh is nil for a channel-level recovery, which Close() does
+	// not wait for.
 	skipOrAbort := func(e TopologyRecoveryEntity) (skip bool, fatal error) {
-		if cb == nil || cb(c, e) {
+		// The application closed the channel, for example from cb for an earlier
+		// entity, so the error is not a recovery failure.
+		if ch, ok := channelMap[e.ChannelID]; ok && ch.closeInit.Load() {
+			return true, nil
+		}
+		if cb == nil {
+			skipped = append(skipped, e)
+			return true, nil
+		}
+		if !c.IsRecoveryEnabled() {
+			return false, ErrClosed
+		}
+		res := make(chan bool, 1)
+		go func() { res <- cb(c, e) }()
+		select {
+		case skip = <-res:
+		case <-cancelCh:
+			return false, ErrClosed
+		}
+		if skip {
 			skipped = append(skipped, e)
 			return true, nil
 		}
