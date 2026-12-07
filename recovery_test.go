@@ -3423,6 +3423,96 @@ func TestConnectionRecoveryCloseFromTopologyEntityError(t *testing.T) {
 	}
 }
 
+type notifyingChannelRecovery struct {
+	DefaultConnectionRecovery
+	channelDone chan struct{}
+}
+
+func (r *notifyingChannelRecovery) OnChannelClose(ch *Channel, err *Error) {
+	r.DefaultConnectionRecovery.OnChannelClose(ch, err)
+	r.channelDone <- struct{}{}
+}
+
+// TestChannelRecoveryConnectionCloseFromTopologyEntityError tests that
+// Connection.Close() called from OnTopologyEntityError during a channel-level
+// recovery leaves the channel closed, even when the callback returns true.
+func TestChannelRecoveryConnectionCloseFromTopologyEntityError(t *testing.T) {
+	queueName := "test_channel_recovery_connection_close_from_callback_q"
+	defer deleteQueueOutOfBand(t, queueName)
+
+	closeReturned := make(chan error, 1)
+	connRecovery := &notifyingChannelRecovery{channelDone: make(chan struct{}, 1)}
+	conn, err := DialConfig(amqpURL, Config{
+		Locale: defaultLocale,
+		Recovery: &Recovery{
+			ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 3, RetryInterval: 200 * time.Millisecond},
+			ConnectionRecovery: connRecovery,
+			OnTopologyEntityError: func(c *Connection, _ TopologyRecoveryEntity) bool {
+				select {
+				case closeReturned <- c.Close():
+				default:
+				}
+				return true
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("DialConfig failed: %v", err)
+	}
+	defer conn.Close()
+
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel failed: %v", err)
+	}
+	if _, err := ch.QueueDeclare(queueName, true, false, false, false, Table{"x-max-length": int32(10)}); err != nil {
+		t.Fatalf("QueueDeclare failed: %v", err)
+	}
+	redeclareQueueConflicting(t, queueName)
+
+	states := make(chan *StateChanged, 16)
+	ch.NotifyStateChange(states)
+
+	// A NOT_FOUND soft error starts channel-level recovery.
+	if _, err := ch.QueueDeclarePassive("test_channel_recovery_missing_q", false, false, false, false, nil); err == nil {
+		t.Fatalf("expected QueueDeclarePassive on a missing queue to fail")
+	}
+
+	select {
+	case <-connRecovery.channelDone:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("channel recovery did not finish")
+	}
+	select {
+	case err := <-closeReturned:
+		t.Logf("Close() inside OnTopologyEntityError returned: %v", err)
+	default:
+		t.Fatalf("OnTopologyEntityError was not called")
+	}
+
+	closed := false
+drain:
+	for {
+		select {
+		case sc, ok := <-states:
+			if !ok {
+				break drain
+			}
+			if closed && sc.To == StateReconnecting {
+				t.Fatalf("channel moved to StateReconnecting after StateClosed")
+			}
+			if sc.To == StateClosed {
+				closed = true
+			}
+		case <-time.After(time.Second):
+			break drain
+		}
+	}
+	if s := ch.lifeCycle.State(); s != StateClosed {
+		t.Fatalf("expected channel in StateClosed, got %s", s)
+	}
+}
+
 // TestConnectionRecoveryChannelCloseFromTopologyEntityError tests that
 // Channel.Close() called from OnTopologyEntityError on the failing channel closes
 // its consumer and NotifyClose listeners, and recovery completes.

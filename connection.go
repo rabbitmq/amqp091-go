@@ -1861,7 +1861,7 @@ func (c *Connection) Reconnect() (err error) {
 			if err = ch.reconnectChannel(); err != nil {
 				// A channel closed by the application during recovery is
 				// dropped rather than failing the whole attempt.
-				if c.IsRecoveryEnabled() && c.teardownChannelIfCloseInit(ch) {
+				if !c.closeRequested() && c.teardownChannelIfCloseInit(ch) {
 					Logger.Printf("Connection recovery skipped channel %d: closed by the application", ch.id)
 					err = nil
 					continue
@@ -1923,15 +1923,17 @@ func (c *Connection) resetState() {
 	c.rpc = make(chan message)
 }
 
+// closeRequested reports whether Close or CloseDeadline has started closing
+// the connection.
+func (c *Connection) closeRequested() bool {
+	c.closeM.Lock()
+	defer c.closeM.Unlock()
+	return c.closeInit
+}
+
 // IsRecoveryEnabled checks if the recovery is enabled.
 func (c *Connection) IsRecoveryEnabled() bool {
-	if c == nil {
-		return false
-	}
-	c.closeM.Lock()
-	closedOrClosing := c.closeInit
-	c.closeM.Unlock()
-	if closedOrClosing {
+	if c == nil || c.closeRequested() {
 		return false
 	}
 	return c.Config.Recovery != nil &&
@@ -2561,7 +2563,7 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 			skipped = append(skipped, e)
 			return true, nil
 		}
-		if !c.IsRecoveryEnabled() {
+		if c.closeRequested() {
 			return false, ErrClosed
 		}
 		res := make(chan bool, 1)
@@ -2569,6 +2571,10 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 		select {
 		case skip = <-res:
 		case <-cancelCh:
+			return false, ErrClosed
+		}
+		// cb may have closed the connection and still returned true.
+		if c.closeRequested() {
 			return false, ErrClosed
 		}
 		if skip {
