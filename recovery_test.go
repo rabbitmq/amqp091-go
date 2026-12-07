@@ -3310,3 +3310,383 @@ waitOpen:
 			queueName)
 	}
 }
+
+// redeclareQueueConflicting replaces queue out of band with a different
+// x-max-length, so that its recovery-time redeclare fails with PRECONDITION_FAILED.
+func redeclareQueueConflicting(t *testing.T, queue string) {
+	t.Helper()
+	adminConn, err := DialConfig(amqpURL, Config{Locale: defaultLocale})
+	if err != nil {
+		t.Fatalf("admin DialConfig failed: %v", err)
+	}
+	defer adminConn.Close()
+	adminCh, err := adminConn.Channel()
+	if err != nil {
+		t.Fatalf("admin Channel failed: %v", err)
+	}
+	if _, err := adminCh.QueueDelete(queue, false, false, false); err != nil {
+		t.Fatalf("admin QueueDelete failed: %v", err)
+	}
+	if _, err := adminCh.QueueDeclare(queue, true, false, false, false, Table{"x-max-length": int32(99)}); err != nil {
+		t.Fatalf("admin QueueDeclare failed: %v", err)
+	}
+}
+
+func deleteQueueOutOfBand(t *testing.T, queue string) {
+	adminConn, err := DialConfig(amqpURL, Config{Locale: defaultLocale})
+	if err != nil {
+		t.Logf("cleanup: admin DialConfig failed: %v", err)
+		return
+	}
+	defer adminConn.Close()
+	adminCh, err := adminConn.Channel()
+	if err != nil {
+		t.Logf("cleanup: admin Channel failed: %v", err)
+		return
+	}
+	if _, err := adminCh.QueueDelete(queue, false, false, false); err != nil {
+		t.Logf("cleanup: QueueDelete %s failed: %v", queue, err)
+	}
+}
+
+// TestConnectionRecoveryCloseFromTopologyEntityError tests that Connection.Close()
+// called from OnTopologyEntityError returns, aborts recovery, and leaves the
+// connection closed.
+func TestConnectionRecoveryCloseFromTopologyEntityError(t *testing.T) {
+	connectionName := "test-connection-recovery-close-from-callback"
+	queueName := "test_close_from_callback_q"
+	defer deleteQueueOutOfBand(t, queueName)
+
+	properties := NewConnectionProperties()
+	properties.SetClientConnectionName(connectionName)
+	closeReturned := make(chan error, 1)
+	conn, err := DialConfig(amqpURL, Config{
+		Locale:     defaultLocale,
+		Properties: properties,
+		Recovery: &Recovery{
+			ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 3, RetryInterval: 200 * time.Millisecond},
+			OnTopologyEntityError: func(c *Connection, _ TopologyRecoveryEntity) bool {
+				select {
+				case closeReturned <- c.Close():
+				default:
+				}
+				return false
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("DialConfig failed: %v", err)
+	}
+	defer conn.Close()
+
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel failed: %v", err)
+	}
+	if _, err := ch.QueueDeclare(queueName, true, false, false, false, Table{"x-max-length": int32(10)}); err != nil {
+		t.Fatalf("QueueDeclare failed: %v", err)
+	}
+	redeclareQueueConflicting(t, queueName)
+
+	states := make(chan *StateChanged, 16)
+	conn.NotifyStateChange(states)
+
+	dropConnection(t, connectionName)
+
+	select {
+	case err := <-closeReturned:
+		t.Logf("Close() inside OnTopologyEntityError returned: %v", err)
+	case <-time.After(30 * time.Second):
+		t.Fatalf("Close() inside OnTopologyEntityError did not return")
+	}
+
+	deadline := time.After(10 * time.Second)
+	for {
+		select {
+		case sc := <-states:
+			if sc.To == StateOpen {
+				t.Fatalf("connection recovered after Close() was called: %s", sc)
+			}
+			if sc.To != StateClosed {
+				continue
+			}
+			if !conn.IsClosed() {
+				t.Fatalf("connection reached StateClosed but IsClosed() is false")
+			}
+			if err := conn.Close(); err != ErrClosed {
+				t.Fatalf("expected ErrClosed from Close() on a closed connection, got %v", err)
+			}
+			return
+		case <-deadline:
+			t.Fatalf("connection did not reach StateClosed, state=%s", conn.lifeCycle.State())
+		}
+	}
+}
+
+type notifyingChannelRecovery struct {
+	DefaultConnectionRecovery
+	channelDone chan struct{}
+}
+
+func (r *notifyingChannelRecovery) OnChannelClose(ch *Channel, err *Error) {
+	r.DefaultConnectionRecovery.OnChannelClose(ch, err)
+	r.channelDone <- struct{}{}
+}
+
+// TestChannelRecoveryConnectionCloseFromTopologyEntityError tests that
+// Connection.Close() called from OnTopologyEntityError during a channel-level
+// recovery leaves the channel closed, even when the callback returns true.
+func TestChannelRecoveryConnectionCloseFromTopologyEntityError(t *testing.T) {
+	queueName := "test_channel_recovery_connection_close_from_callback_q"
+	defer deleteQueueOutOfBand(t, queueName)
+
+	closeReturned := make(chan error, 1)
+	connRecovery := &notifyingChannelRecovery{channelDone: make(chan struct{}, 1)}
+	conn, err := DialConfig(amqpURL, Config{
+		Locale: defaultLocale,
+		Recovery: &Recovery{
+			ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 3, RetryInterval: 200 * time.Millisecond},
+			ConnectionRecovery: connRecovery,
+			OnTopologyEntityError: func(c *Connection, _ TopologyRecoveryEntity) bool {
+				select {
+				case closeReturned <- c.Close():
+				default:
+				}
+				return true
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("DialConfig failed: %v", err)
+	}
+	defer conn.Close()
+
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel failed: %v", err)
+	}
+	if _, err := ch.QueueDeclare(queueName, true, false, false, false, Table{"x-max-length": int32(10)}); err != nil {
+		t.Fatalf("QueueDeclare failed: %v", err)
+	}
+	redeclareQueueConflicting(t, queueName)
+
+	states := make(chan *StateChanged, 16)
+	ch.NotifyStateChange(states)
+
+	// A NOT_FOUND soft error starts channel-level recovery.
+	if _, err := ch.QueueDeclarePassive("test_channel_recovery_missing_q", false, false, false, false, nil); err == nil {
+		t.Fatalf("expected QueueDeclarePassive on a missing queue to fail")
+	}
+
+	select {
+	case <-connRecovery.channelDone:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("channel recovery did not finish")
+	}
+	select {
+	case err := <-closeReturned:
+		t.Logf("Close() inside OnTopologyEntityError returned: %v", err)
+	default:
+		t.Fatalf("OnTopologyEntityError was not called")
+	}
+
+	closed := false
+drain:
+	for {
+		select {
+		case sc, ok := <-states:
+			if !ok {
+				break drain
+			}
+			if closed && sc.To == StateReconnecting {
+				t.Fatalf("channel moved to StateReconnecting after StateClosed")
+			}
+			if sc.To == StateClosed {
+				closed = true
+			}
+		case <-time.After(time.Second):
+			break drain
+		}
+	}
+	if s := ch.lifeCycle.State(); s != StateClosed {
+		t.Fatalf("expected channel in StateClosed, got %s", s)
+	}
+}
+
+// TestConnectionRecoveryChannelCloseFromTopologyEntityError tests that
+// Channel.Close() called from OnTopologyEntityError on the failing channel closes
+// its consumer and NotifyClose listeners, and recovery completes.
+func TestConnectionRecoveryChannelCloseFromTopologyEntityError(t *testing.T) {
+	connectionName := "test-connection-recovery-channel-close-from-callback"
+	queueName := "test_channel_close_from_callback_q"
+	defer deleteQueueOutOfBand(t, queueName)
+
+	properties := NewConnectionProperties()
+	properties.SetClientConnectionName(connectionName)
+	var chRef atomic.Pointer[Channel]
+	chCloseErrs := make(chan error, 16)
+	conn, err := DialConfig(amqpURL, Config{
+		Locale:     defaultLocale,
+		Properties: properties,
+		Recovery: &Recovery{
+			ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 3, RetryInterval: 200 * time.Millisecond},
+			OnTopologyEntityError: func(_ *Connection, _ TopologyRecoveryEntity) bool {
+				select {
+				case chCloseErrs <- chRef.Load().Close():
+				default:
+				}
+				return true
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("DialConfig failed: %v", err)
+	}
+	defer conn.Close()
+
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel failed: %v", err)
+	}
+	chRef.Store(ch)
+	if _, err := ch.QueueDeclare(queueName, true, false, false, false, Table{"x-max-length": int32(10)}); err != nil {
+		t.Fatalf("QueueDeclare failed: %v", err)
+	}
+	redeclareQueueConflicting(t, queueName)
+	msgs, err := ch.Consume(queueName, "channel-close-from-callback-consumer", true, false, false, false, nil)
+	if err != nil {
+		t.Fatalf("Consume failed: %v", err)
+	}
+	chClosed := ch.NotifyClose(make(chan *Error, 1))
+	states := make(chan *StateChanged, 16)
+	conn.NotifyStateChange(states)
+
+	dropConnection(t, connectionName)
+
+	deadline := time.After(30 * time.Second)
+waitOpen:
+	for {
+		select {
+		case sc := <-states:
+			if sc.To == StateOpen {
+				break waitOpen
+			}
+		case <-deadline:
+			t.Fatalf("connection did not reach StateOpen")
+		}
+	}
+
+	select {
+	case err := <-chCloseErrs:
+		t.Logf("Channel.Close() inside OnTopologyEntityError returned: %v", err)
+	default:
+		t.Fatalf("OnTopologyEntityError was not called")
+	}
+	if !ch.IsClosed() {
+		t.Fatalf("channel is not closed after Close() in OnTopologyEntityError")
+	}
+
+	select {
+	case _, ok := <-msgs:
+		if ok {
+			t.Fatalf("unexpected delivery on a closed channel")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("consumer delivery channel not closed")
+	}
+	// The listener may hold the CONNECTION_FORCED error from the drop first.
+	listenerDeadline := time.After(3 * time.Second)
+	for {
+		select {
+		case _, ok := <-chClosed:
+			if !ok {
+				return
+			}
+		case <-listenerDeadline:
+			t.Fatalf("channel NotifyClose listener not closed")
+		}
+	}
+}
+
+// TestConnectionRecoveryChannelCloseFromTopologyEntityErrorSkipsRemaining tests
+// that after OnTopologyEntityError closes the channel, the channel's remaining
+// consumers do not invoke the callback again.
+func TestConnectionRecoveryChannelCloseFromTopologyEntityErrorSkipsRemaining(t *testing.T) {
+	connectionName := "test-connection-recovery-channel-close-skips-remaining"
+	queueName := "test_channel_close_skips_remaining_q"
+	defer deleteQueueOutOfBand(t, queueName)
+
+	adminConn, err := DialConfig(amqpURL, Config{Locale: defaultLocale})
+	if err != nil {
+		t.Fatalf("admin DialConfig failed: %v", err)
+	}
+	defer adminConn.Close()
+	adminCh, err := adminConn.Channel()
+	if err != nil {
+		t.Fatalf("admin Channel failed: %v", err)
+	}
+	// Declared out of band so that recovery does not redeclare it.
+	if _, err := adminCh.QueueDeclare(queueName, true, false, false, false, nil); err != nil {
+		t.Fatalf("admin QueueDeclare failed: %v", err)
+	}
+
+	properties := NewConnectionProperties()
+	properties.SetClientConnectionName(connectionName)
+	var chRef atomic.Pointer[Channel]
+	var calls atomic.Int32
+	conn, err := DialConfig(amqpURL, Config{
+		Locale:     defaultLocale,
+		Properties: properties,
+		Recovery: &Recovery{
+			ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 3, RetryInterval: 2 * time.Second},
+			OnTopologyEntityError: func(_ *Connection, e TopologyRecoveryEntity) bool {
+				calls.Add(1)
+				t.Logf("OnTopologyEntityError: %v", e)
+				_ = chRef.Load().Close()
+				return true
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("DialConfig failed: %v", err)
+	}
+	defer conn.Close()
+
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel failed: %v", err)
+	}
+	chRef.Store(ch)
+	for _, tag := range []string{"skips-remaining-a", "skips-remaining-b"} {
+		if _, err := ch.Consume(queueName, tag, true, false, false, false, nil); err != nil {
+			t.Fatalf("Consume %s failed: %v", tag, err)
+		}
+	}
+	states := make(chan *StateChanged, 16)
+	conn.NotifyStateChange(states)
+
+	dropConnection(t, connectionName)
+	// Recovery waits RetryInterval before redialing, so basic.consume then fails with NOT_FOUND.
+	if _, err := adminCh.QueueDelete(queueName, false, false, false); err != nil {
+		t.Fatalf("admin QueueDelete failed: %v", err)
+	}
+
+	deadline := time.After(30 * time.Second)
+	for {
+		select {
+		case sc := <-states:
+			if sc.To != StateOpen {
+				continue
+			}
+			if n := calls.Load(); n != 1 {
+				t.Fatalf("expected OnTopologyEntityError to be called once, got %d", n)
+			}
+			if n := len(sc.SkippedTopologyEntities); n != 1 {
+				t.Fatalf("expected 1 skipped entity, got %d: %v", n, sc.SkippedTopologyEntities)
+			}
+			return
+		case <-deadline:
+			t.Fatalf("connection did not reach StateOpen")
+		}
+	}
+}
