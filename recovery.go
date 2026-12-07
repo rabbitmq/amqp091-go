@@ -205,10 +205,15 @@ type Recovery struct {
 	// binding — the same queue or exchange may be bound multiple times with different
 	// routing keys. Use EntityName + SecondaryName + RoutingKey together.
 	//
-	// The conn parameter is the connection on which recovery is running. Use it to
-	// retrieve the full declaration arguments of the failed entity when needed:
+	// The conn parameter is the connection on which recovery is running. It is
+	// passed so that one callback can serve several connections; it is not a
+	// handle for issuing calls to the broker (see below).
 	//
-	//	cfg := conn.Channel(e.ChannelID).TopologyConfiguration(true)
+	// To read the full declaration of the failed entity, call TopologyConfiguration
+	// on any Channel of this connection that the application holds. It reads the
+	// client's own records and does not contact the broker:
+	//
+	//	cfg := ch.TopologyConfiguration(true)
 	//
 	// The global flag merges topology from all channels into one connection-scoped
 	// view — appropriate because AMQP exchanges, queues, and bindings are scoped to
@@ -234,6 +239,28 @@ type Recovery struct {
 	//	    // Consumer internals are not exposed via TopologyConfiguration.
 	//	    // The consumer tag is available in e.EntityName.
 	//	}
+	//
+	// The callback runs on its own goroutine while recovery waits for its decision,
+	// so it should only decide whether to skip or abort, and return promptly.
+	// Close on conn does not wait for the callback: the callback may still be
+	// running after Close returns, and recovery then stops without recovering
+	// further entities. In particular:
+	//
+	//   - Do not issue broker calls on conn or its channels from the callback
+	//     (Connection.Channel, declarations, publishes, and so on). Recovery has
+	//     not finished; wait for StateOpen via NotifyStateChange instead.
+	//   - Calling Close on conn is supported and stops recovery. During a
+	//     connection-level recovery it returns ErrClosed, and the connection
+	//     reaches StateClosed shortly after Close returns rather than before; wait
+	//     for StateClosed via NotifyStateChange if that matters. During a
+	//     channel-level recovery, the connection is open, and Close closes it as
+	//     it would outside the callback.
+	//   - Calling Close on a Channel is supported: the channel is closed together
+	//     with its consumers and listeners, and its remaining topology is not
+	//     recovered.
+	//
+	// Anything else, such as redeclaring a skipped entity with new arguments, belongs
+	// in a NotifyStateChange listener that reacts to SkippedTopologyEntities.
 	//
 	// Skipped-entity errors are collected and delivered to NotifyStateChange listeners
 	// in the SkippedTopologyEntities field of the StateReconnecting→StateOpen transition, so the
