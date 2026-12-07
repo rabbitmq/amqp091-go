@@ -1166,6 +1166,19 @@ func (c *Connection) releaseChannel(ch *Channel) {
 	}
 }
 
+// teardownChannelIfCloseInit unregisters a channel the application closed and
+// closes its listeners, and reports whether the application closed it. Both
+// steps are no-ops for a channel that is already torn down. Recovery must not
+// reopen a channel for which it returns true.
+func (c *Connection) teardownChannelIfCloseInit(ch *Channel) bool {
+	if !ch.closeInit.Load() {
+		return false
+	}
+	c.releaseChannel(ch)
+	ch.cleanup(nil)
+	return true
+}
+
 // reregisterChannel re-adds a channel to the registry if it is missing, without
 // allocating a new id. Used by Channel.reopenIfClosed to restore a channel that
 // topology recovery kept around (see closeChannel) after a broker soft error.
@@ -1823,18 +1836,27 @@ func (c *Connection) Reconnect() (err error) {
 		c.m.Unlock()
 
 		// Phase 1: Reconnect and open all channel sessions, apply QoS and Confirms
+		reopened := make([]*Channel, 0, len(channels))
 		for _, ch := range channels {
 			if err = ch.reconnectChannel(); err != nil {
+				// A channel closed by the application during recovery is
+				// dropped rather than failing the whole attempt.
+				if c.IsRecoveryEnabled() && c.teardownChannelIfCloseInit(ch) {
+					Logger.Printf("Connection recovery skipped channel %d: closed by the application", ch.id)
+					err = nil
+					continue
+				}
 				Logger.Printf("Connection recovery failed to reconnect channel %d: %v", ch.id, err)
 				conn.Close()
 				break
 			}
+			reopened = append(reopened, ch)
 		}
 
 		var skippedTopologyEntities []TopologyRecoveryEntity
 		if err == nil && c.IsTopologyRecoveryEnabled() {
-			// Phase 2: Recover topology across all channels via the configured implementation
-			skippedTopologyEntities, err = c.Config.Recovery.TopologyRecovery.RecoverTopology(c, channels)
+			// Phase 2: Recover topology across all reopened channels via the configured implementation.
+			skippedTopologyEntities, err = c.Config.Recovery.TopologyRecovery.RecoverTopology(c, reopened)
 			if err != nil {
 				Logger.Printf("Connection recovery failed to recover topology: %v", err)
 				conn.Close()
