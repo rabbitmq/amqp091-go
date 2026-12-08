@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -384,5 +385,157 @@ func TestReconnectChannelAbortsWhenCloseWonTheRace(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("reconnectChannel() did not return within 2s — it did not abort on closeInit and is stuck in its retry loop")
+	}
+}
+
+func TestDeliveryTagOffsetAcrossSessions(t *testing.T) {
+	t.Parallel()
+
+	ch := newChannel(nil, 1)
+	resetState := func() {
+		ch.destructorM.Lock()
+		defer ch.destructorM.Unlock()
+		ch.m.Lock()
+		defer ch.m.Unlock()
+		ch.resetState()
+	}
+
+	for _, tag := range []uint64{1, 3, 2} {
+		if got := ch.adjustDeliveryTag(tag); got != tag {
+			t.Fatalf("first session: adjustDeliveryTag(%d) = %d, want %d", tag, got, tag)
+		}
+	}
+
+	resetState()
+	if got := ch.adjustDeliveryTag(1); got != 4 {
+		t.Fatalf("second session: adjustDeliveryTag(1) = %d, want 4", got)
+	}
+	if got := ch.adjustDeliveryTag(2); got != 5 {
+		t.Fatalf("second session: adjustDeliveryTag(2) = %d, want 5", got)
+	}
+
+	// A session that received no deliveries, such as a failed reopen attempt,
+	// must not move the offset.
+	resetState()
+	resetState()
+	if got := ch.deliveryTagOffset.Load(); got != 5 {
+		t.Fatalf("offset after empty sessions = %d, want 5", got)
+	}
+
+	for _, tc := range []struct {
+		tag   uint64
+		want  uint64
+		valid bool
+	}{
+		{tag: 0, want: 0, valid: true},
+		{tag: 1, valid: false},
+		{tag: 5, valid: false},
+		{tag: 6, want: 1, valid: true},
+		{tag: 9, want: 4, valid: true},
+	} {
+		got, ok := ch.wireDeliveryTag(tc.tag)
+		if ok != tc.valid || got != tc.want {
+			t.Errorf("wireDeliveryTag(%d) = (%d, %v), want (%d, %v)", tc.tag, got, ok, tc.want, tc.valid)
+		}
+	}
+}
+
+func TestAcknowledgementsDropStaleDeliveryTags(t *testing.T) {
+	const consumerTag = "consumer-tag"
+
+	rwc, srv := newSession(t)
+	t.Cleanup(func() { rwc.Close() })
+
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		srv.connectionOpen()
+		srv.channelOpen(1)
+
+		srv.recv(1, &basicConsume{})
+		srv.send(1, &basicConsumeOk{ConsumerTag: consumerTag})
+		srv.send(1, &basicDeliver{ConsumerTag: consumerTag, DeliveryTag: 1})
+
+		srv.recv(1, &basicGet{})
+		srv.send(1, &basicGetOk{DeliveryTag: 2})
+
+		// Stale tags send nothing, so only these frames arrive, in order.
+		for _, want := range []message{
+			&basicAck{DeliveryTag: 2, Multiple: true},
+			&basicNack{DeliveryTag: 1, Multiple: true, Requeue: true},
+			&basicAck{DeliveryTag: 0, Multiple: true},
+			&basicReject{DeliveryTag: 1},
+		} {
+			got := srv.recv(1, reflect.New(reflect.TypeOf(want).Elem()).Interface().(message))
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("server received %#v, want %#v", got, want)
+			}
+		}
+
+		srv.connectionClose()
+	}()
+
+	c, err := Open(rwc, defaultConfig())
+	if err != nil {
+		t.Fatalf("could not create connection: %v", err)
+	}
+	ch, err := c.Channel()
+	if err != nil {
+		t.Fatalf("could not open channel: %v", err)
+	}
+
+	// Simulate a channel that has recovered after a first session whose
+	// highest delivery tag was 3.
+	ch.deliveryTagOffset.Store(3)
+
+	deliveries, err := ch.Consume("queue", consumerTag, false, false, false, false, nil)
+	if err != nil {
+		t.Fatalf("consume: %v", err)
+	}
+	select {
+	case d := <-deliveries:
+		if d.DeliveryTag != 4 {
+			t.Fatalf("consumed delivery tag = %d, want 4", d.DeliveryTag)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for delivery")
+	}
+	msg, ok, err := ch.Get("queue", false)
+	if err != nil || !ok {
+		t.Fatalf("get: ok=%v err=%v", ok, err)
+	}
+	if msg.DeliveryTag != 5 {
+		t.Fatalf("get delivery tag = %d, want 5", msg.DeliveryTag)
+	}
+
+	calls := []struct {
+		name string
+		call func() error
+	}{
+		{"stale Ack multiple at offset", func() error { return ch.Ack(3, true) }},
+		{"stale Ack", func() error { return ch.Ack(1, false) }},
+		{"Ack multiple", func() error { return ch.Ack(5, true) }},
+		{"stale Nack multiple", func() error { return ch.Nack(2, true, true) }},
+		{"Nack multiple", func() error { return ch.Nack(4, true, true) }},
+		{"Ack all outstanding", func() error { return ch.Ack(0, true) }},
+		{"stale Reject", func() error { return ch.Reject(3, false) }},
+		{"Reject", func() error { return ch.Reject(4, false) }},
+	}
+	for _, tc := range calls {
+		if err := tc.call(); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+	}
+
+	if err := c.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if err := ch.Ack(3, false); err != ErrClosed {
+		t.Fatalf("stale Ack on closed channel = %v, want ErrClosed", err)
+	}
+	select {
+	case <-srvDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for the server to finish")
 	}
 }

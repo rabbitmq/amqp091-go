@@ -50,6 +50,9 @@ type Delivery struct {
 	// Valid only with Channel.Get
 	MessageCount uint32
 
+	// With recovery enabled, delivery tags keep increasing across recoveries
+	// instead of restarting at 1, so after a recovery they no longer match the
+	// tags the server sent.
 	DeliveryTag uint64
 	Redelivered bool
 	Exchange    string // basic.publish exchange
@@ -117,6 +120,9 @@ of deliveries.
 An error will indicate that the acknowledge could not be delivered to the
 channel it was sent from.
 
+With recovery enabled, on an open channel, the acknowledgement for a delivery
+received before a recovery is not sent and returns nil. See Channel.Ack.
+
 Either Delivery.Ack, Delivery.Reject or Delivery.Nack must be called for every
 delivery that is not automatically acknowledged.
 */
@@ -136,6 +142,9 @@ message, it will be dropped.
 
 If you are batch processing deliveries, and your server supports it, prefer
 Delivery.Nack.
+
+With recovery enabled, on an open channel, the rejection for a delivery
+received before a recovery is not sent and returns nil. See Channel.Reject.
 
 Either Delivery.Ack, Delivery.Reject or Delivery.Nack must be called for every
 delivery that is not automatically acknowledged.
@@ -161,6 +170,10 @@ dropped or delivered to a server configured dead-letter queue.
 This method must not be used to select or requeue messages the client wishes
 not to handle, rather it is to inform the server that the client is incapable
 of handling this message at this time.
+
+With recovery enabled, on an open channel, the negative acknowledgement for a
+delivery received before a recovery is not sent and returns nil. See
+Channel.Nack.
 
 Either Delivery.Ack, Delivery.Reject or Delivery.Nack must be called for every
 delivery that is not automatically acknowledged.

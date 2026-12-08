@@ -8,6 +8,8 @@ package amqp091
 import (
 	"context"
 	"net/url"
+	"sort"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -3688,5 +3690,139 @@ func TestConnectionRecoveryChannelCloseFromTopologyEntityErrorSkipsRemaining(t *
 		case <-deadline:
 			t.Fatalf("connection did not reach StateOpen")
 		}
+	}
+}
+
+// TestConnectionRecoveryStaleDeliveryTagAck covers
+// https://github.com/rabbitmq/amqp091-go/issues/428: delivery tags restart at
+// 1 on the recovered broker session, so acknowledging a delivery received
+// before recovery must not acknowledge the new delivery that holds the same
+// broker tag.
+func TestConnectionRecoveryStaleDeliveryTagAck(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ack  func(d Delivery) error
+	}{
+		{"Ack", func(d Delivery) error { return d.Ack(false) }},
+		{"AckMultiple", func(d Delivery) error { return d.Ack(true) }},
+		{"NackMultiple", func(d Delivery) error { return d.Nack(true, false) }},
+		{"Reject", func(d Delivery) error { return d.Reject(false) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			connectionName := "test-connection-recovery-stale-tag-" + tc.name
+			queueName := "recovery_stale_tag_" + tc.name
+
+			admin := integrationConnection(t, connectionName+"-admin")
+			defer admin.Close()
+			adminCh, err := admin.Channel()
+			if err != nil {
+				t.Fatalf("admin channel: %v", err)
+			}
+			_, _ = adminCh.QueueDelete(queueName, false, false, false)
+			if _, err := adminCh.QueueDeclare(queueName, true, false, false, false, nil); err != nil {
+				t.Fatalf("QueueDeclare: %v", err)
+			}
+			defer func() { _, _ = adminCh.QueueDelete(queueName, false, false, false) }()
+			publish := func(body string) {
+				if err := adminCh.Publish("", queueName, false, false, Publishing{Body: []byte(body)}); err != nil {
+					t.Fatalf("publish %s: %v", body, err)
+				}
+			}
+
+			properties := NewConnectionProperties()
+			properties.SetClientConnectionName(connectionName)
+			conn, err := DialConfig(amqpURL, Config{
+				Recovery: &Recovery{
+					ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 5, RetryInterval: time.Second},
+				},
+				Locale:     defaultLocale,
+				Properties: properties,
+			})
+			if err != nil {
+				t.Fatalf("DialConfig: %v", err)
+			}
+			defer conn.Close()
+
+			ch, err := conn.Channel()
+			if err != nil {
+				t.Fatalf("Channel: %v", err)
+			}
+			deliveries, err := ch.Consume(queueName, "", false, false, false, false, nil)
+			if err != nil {
+				t.Fatalf("Consume: %v", err)
+			}
+			recv := func() Delivery {
+				t.Helper()
+				select {
+				case d := <-deliveries:
+					t.Logf("received %s tag=%d redelivered=%v", d.Body, d.DeliveryTag, d.Redelivered)
+					return d
+				case <-time.After(10 * time.Second):
+					t.Fatalf("timeout waiting for delivery")
+				}
+				return Delivery{}
+			}
+
+			publish("A")
+			publish("B")
+			publish("C")
+			a, b, staleC := recv(), recv(), recv()
+			if err := a.Ack(false); err != nil {
+				t.Fatalf("ack A: %v", err)
+			}
+			if err := b.Ack(false); err != nil {
+				t.Fatalf("ack B: %v", err)
+			}
+			// The broker handles a channel's frames in order, so this reply
+			// guarantees the acks above are applied before the connection drops.
+			if _, err := ch.QueueDeclarePassive(queueName, true, false, false, false, nil); err != nil {
+				t.Fatalf("QueueDeclarePassive: %v", err)
+			}
+
+			stateChanged := make(chan *StateChanged, 10)
+			conn.NotifyStateChange(stateChanged)
+			chanStateChanged := make(chan *StateChanged, 10)
+			ch.NotifyStateChange(chanStateChanged)
+			dropConnection(t, connectionName)
+			waitForConnectionOpen(t, stateChanged)
+			waitForChannelOpen(t, chanStateChanged)
+
+			redeliveredC := recv()
+			publish("D")
+			publish("E")
+			d, e := recv(), recv()
+			if string(redeliveredC.Body) != "C" || string(d.Body) != "D" || string(e.Body) != "E" {
+				t.Fatalf("unexpected post-recovery deliveries: %s %s %s", redeliveredC.Body, d.Body, e.Body)
+			}
+			if e.DeliveryTag <= staleC.DeliveryTag {
+				t.Fatalf("post-recovery tag %d is not above pre-recovery tag %d", e.DeliveryTag, staleC.DeliveryTag)
+			}
+
+			if err := tc.ack(staleC); err != nil {
+				t.Fatalf("stale acknowledgement: %v", err)
+			}
+
+			// Closing the channel requeues everything still unacknowledged.
+			if err := ch.Close(); err != nil {
+				t.Fatalf("channel close: %v", err)
+			}
+			var remaining []string
+			deadline := time.Now().Add(5 * time.Second)
+			for len(remaining) < 3 && time.Now().Before(deadline) {
+				m, ok, err := adminCh.Get(queueName, true)
+				if err != nil {
+					t.Fatalf("Get: %v", err)
+				}
+				if !ok {
+					time.Sleep(100 * time.Millisecond)
+					continue
+				}
+				remaining = append(remaining, string(m.Body))
+			}
+			sort.Strings(remaining)
+			if got := strings.Join(remaining, ","); got != "C,D,E" {
+				t.Fatalf("messages left in queue = [%s], want [C,D,E]: the stale acknowledgement reached a post-recovery delivery", got)
+			}
+		})
 	}
 }
