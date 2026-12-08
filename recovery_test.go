@@ -7,9 +7,11 @@ package amqp091
 
 import (
 	"context"
+	"net"
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -3824,5 +3826,306 @@ func TestConnectionRecoveryStaleDeliveryTagAck(t *testing.T) {
 				t.Fatalf("messages left in queue = [%s], want [C,D,E]: the stale acknowledgement reached a post-recovery delivery", got)
 			}
 		})
+	}
+}
+
+// TestConnectionRecoveryNoWaitRedeclareRejected verifies that when the
+// recovery-time redeclare of an entity originally declared with noWait is
+// rejected, it is reported through OnTopologyEntityError, which requires the
+// replay to wait for the reply.
+func TestConnectionRecoveryNoWaitRedeclareRejected(t *testing.T) {
+	const consumerQueue = "test_nowait_rejected_consumer_q"
+
+	// Each setup declares an entity with noWait on ch and makes its replay
+	// fail, using admin for everything that must not be recorded. The passive
+	// declares wait until the broker has processed the noWait method.
+	cases := []struct {
+		name       string
+		entityType TopologyRecoveryEntityType
+		setup      func(t *testing.T, ch, admin *Channel) (cleanup func())
+	}{
+		{
+			name:       "queue",
+			entityType: TopologyEntityQueue,
+			setup: func(t *testing.T, ch, admin *Channel) func() {
+				q := "test_nowait_rejected_q"
+				_, _ = admin.QueueDelete(q, false, false, false)
+				if _, err := ch.QueueDeclare(q, true, false, false, true, Table{"x-max-length": int32(10)}); err != nil {
+					t.Fatalf("QueueDeclare failed: %v", err)
+				}
+				if _, err := ch.QueueDeclarePassive(q, true, false, false, false, nil); err != nil {
+					t.Fatalf("QueueDeclarePassive failed: %v", err)
+				}
+				if _, err := admin.QueueDelete(q, false, false, false); err != nil {
+					t.Fatalf("admin QueueDelete failed: %v", err)
+				}
+				if _, err := admin.QueueDeclare(q, true, false, false, false, Table{"x-max-length": int32(99)}); err != nil {
+					t.Fatalf("admin QueueDeclare (conflicting) failed: %v", err)
+				}
+				return func() { _, _ = admin.QueueDelete(q, false, false, false) }
+			},
+		},
+		{
+			name:       "exchange",
+			entityType: TopologyEntityExchange,
+			setup: func(t *testing.T, ch, admin *Channel) func() {
+				ex := "test_nowait_rejected_ex"
+				_ = admin.ExchangeDelete(ex, false, false)
+				if err := ch.ExchangeDeclare(ex, "direct", true, false, false, true, nil); err != nil {
+					t.Fatalf("ExchangeDeclare failed: %v", err)
+				}
+				if err := ch.ExchangeDeclarePassive(ex, "direct", true, false, false, false, nil); err != nil {
+					t.Fatalf("ExchangeDeclarePassive failed: %v", err)
+				}
+				if err := admin.ExchangeDelete(ex, false, false); err != nil {
+					t.Fatalf("admin ExchangeDelete failed: %v", err)
+				}
+				if err := admin.ExchangeDeclare(ex, "fanout", true, false, false, false, nil); err != nil {
+					t.Fatalf("admin ExchangeDeclare (conflicting) failed: %v", err)
+				}
+				return func() { _ = admin.ExchangeDelete(ex, false, false) }
+			},
+		},
+		{
+			name:       "queue binding",
+			entityType: TopologyEntityQueueBinding,
+			setup: func(t *testing.T, ch, admin *Channel) func() {
+				ex := "test_nowait_rejected_qb_ex"
+				q := "test_nowait_rejected_qb_q"
+				_ = admin.ExchangeDelete(ex, false, false)
+				_, _ = admin.QueueDelete(q, false, false, false)
+				if err := admin.ExchangeDeclare(ex, "direct", true, false, false, false, nil); err != nil {
+					t.Fatalf("admin ExchangeDeclare failed: %v", err)
+				}
+				if _, err := admin.QueueDeclare(q, true, false, false, false, nil); err != nil {
+					t.Fatalf("admin QueueDeclare failed: %v", err)
+				}
+				if err := ch.QueueBind(q, "k", ex, true, nil); err != nil {
+					t.Fatalf("QueueBind failed: %v", err)
+				}
+				if _, err := ch.QueueDeclarePassive(q, true, false, false, false, nil); err != nil {
+					t.Fatalf("QueueDeclarePassive failed: %v", err)
+				}
+				if err := admin.ExchangeDelete(ex, false, false); err != nil {
+					t.Fatalf("admin ExchangeDelete failed: %v", err)
+				}
+				return func() { _, _ = admin.QueueDelete(q, false, false, false) }
+			},
+		},
+		{
+			name:       "exchange binding",
+			entityType: TopologyEntityExchangeBinding,
+			setup: func(t *testing.T, ch, admin *Channel) func() {
+				src := "test_nowait_rejected_eb_src"
+				dst := "test_nowait_rejected_eb_dst"
+				for _, ex := range []string{src, dst} {
+					_ = admin.ExchangeDelete(ex, false, false)
+					if err := admin.ExchangeDeclare(ex, "direct", true, false, false, false, nil); err != nil {
+						t.Fatalf("admin ExchangeDeclare failed: %v", err)
+					}
+				}
+				if err := ch.ExchangeBind(dst, "k", src, true, nil); err != nil {
+					t.Fatalf("ExchangeBind failed: %v", err)
+				}
+				if err := ch.ExchangeDeclarePassive(dst, "direct", true, false, false, false, nil); err != nil {
+					t.Fatalf("ExchangeDeclarePassive failed: %v", err)
+				}
+				if err := admin.ExchangeDelete(src, false, false); err != nil {
+					t.Fatalf("admin ExchangeDelete failed: %v", err)
+				}
+				return func() { _ = admin.ExchangeDelete(dst, false, false) }
+			},
+		},
+		{
+			// The queue is deleted after the connection is dropped (below): while
+			// the consumer is live the broker would cancel it and the client
+			// would forget it.
+			name:       "consumer",
+			entityType: TopologyEntityConsumer,
+			setup: func(t *testing.T, ch, admin *Channel) func() {
+				_, _ = admin.QueueDelete(consumerQueue, false, false, false)
+				if _, err := admin.QueueDeclare(consumerQueue, true, false, false, false, nil); err != nil {
+					t.Fatalf("admin QueueDeclare failed: %v", err)
+				}
+				if _, err := ch.Consume(consumerQueue, "test-nowait-rejected-consumer", true, false, false, true, nil); err != nil {
+					t.Fatalf("Consume failed: %v", err)
+				}
+				if _, err := ch.QueueDeclarePassive(consumerQueue, true, false, false, false, nil); err != nil {
+					t.Fatalf("QueueDeclarePassive failed: %v", err)
+				}
+				return func() { _, _ = admin.QueueDelete(consumerQueue, false, false, false) }
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			connectionName := "test-connection-recovery-nowait-rejected-" + strings.ReplaceAll(tc.name, " ", "-")
+			properties := NewConnectionProperties()
+			properties.SetClientConnectionName(connectionName)
+
+			// Hold the reconnect until the post-drop setup has reached the broker.
+			redial := make(chan struct{})
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(redial) }) }
+			var dials atomic.Int32
+			gatedDial := func(network, addr string) (net.Conn, error) {
+				if dials.Add(1) > 1 {
+					<-redial
+				}
+				return DefaultDial(defaultConnectionTimeout)(network, addr)
+			}
+			reported := make(chan TopologyRecoveryEntity, 100)
+			conn, err := DialConfig(amqpURL, Config{
+				Recovery: &Recovery{
+					ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 5, RetryInterval: 100 * time.Millisecond},
+					OnTopologyEntityError: func(_ *Connection, e TopologyRecoveryEntity) bool {
+						select {
+						case reported <- e:
+						default:
+						}
+						return true
+					},
+				},
+				Locale:     defaultLocale,
+				Properties: properties,
+				Dial:       gatedDial,
+			})
+			if err != nil {
+				t.Fatalf("DialConfig failed: %v", err)
+			}
+			defer conn.Close()
+			defer release()
+
+			ch, err := conn.Channel()
+			if err != nil {
+				t.Fatalf("Channel creation failed: %v", err)
+			}
+
+			adminConn, err := DialConfig(amqpURL, Config{Locale: defaultLocale})
+			if err != nil {
+				t.Fatalf("admin DialConfig failed: %v", err)
+			}
+			defer adminConn.Close()
+			adminCh, err := adminConn.Channel()
+			if err != nil {
+				t.Fatalf("admin Channel failed: %v", err)
+			}
+			defer tc.setup(t, ch, adminCh)()
+
+			stateChanged := make(chan *StateChanged, 10)
+			conn.NotifyStateChange(stateChanged)
+			dropConnection(t, connectionName)
+			if tc.entityType == TopologyEntityConsumer {
+				if _, err := adminCh.QueueDelete(consumerQueue, false, false, false); err != nil {
+					t.Fatalf("admin QueueDelete failed: %v", err)
+				}
+			}
+			release()
+			waitForConnectionOpen(t, stateChanged)
+
+			select {
+			case e := <-reported:
+				if e.EntityType != tc.entityType {
+					t.Fatalf("Expected OnTopologyEntityError for a %s, got %s %q: %v", tc.entityType, e.EntityType, e.EntityName, e.Err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("OnTopologyEntityError was not called for the rejected noWait %s", tc.entityType)
+			}
+
+			if ch.IsClosed() {
+				t.Fatalf("Channel is closed after recovery")
+			}
+			if err := ch.ExchangeDeclarePassive("amq.direct", "direct", true, false, false, false, nil); err != nil {
+				t.Fatalf("Channel is not usable after recovery: %v", err)
+			}
+		})
+	}
+}
+
+// TestConnectionRecoveryNoWaitServerNamedQueue verifies that a server-named
+// queue first declared with noWait is recovered, and that it and the ""
+// bindings of every channel stay recorded as "". Later recoveries and
+// QueueDelete("") rely on that record.
+func TestConnectionRecoveryNoWaitServerNamedQueue(t *testing.T) {
+	connectionName := "test-connection-recovery-nowait-server-named-queue"
+	properties := NewConnectionProperties()
+	properties.SetClientConnectionName(connectionName)
+
+	conn, err := DialConfig(amqpURL, Config{
+		Recovery: &Recovery{
+			ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 5, RetryInterval: 100 * time.Millisecond},
+		},
+		Locale:     defaultLocale,
+		Properties: properties,
+	})
+	if err != nil {
+		t.Fatalf("DialConfig failed: %v", err)
+	}
+	defer conn.Close()
+
+	ch1, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel creation failed: %v", err)
+	}
+	ch2, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel creation failed: %v", err)
+	}
+
+	routingKey1 := "test-nowait-server-named-key-1"
+	if _, err := ch1.QueueDeclare("", false, false, true, true, nil); err != nil {
+		t.Fatalf("QueueDeclare failed: %v", err)
+	}
+	if err := ch1.QueueBind("", routingKey1, "amq.direct", false, nil); err != nil {
+		t.Fatalf("QueueBind failed: %v", err)
+	}
+
+	// On ch2, "" refers to ch2's last declared queue.
+	queueName := "test_nowait_server_named_other_q"
+	_, _ = ch2.QueueDelete(queueName, false, false, false)
+	if _, err := ch2.QueueDeclare(queueName, true, false, false, false, nil); err != nil {
+		t.Fatalf("QueueDeclare failed: %v", err)
+	}
+	defer func() { _, _ = ch2.QueueDelete(queueName, false, false, false) }()
+	if err := ch2.QueueBind("", "test-nowait-server-named-key-2", "amq.direct", false, nil); err != nil {
+		t.Fatalf("QueueBind failed: %v", err)
+	}
+
+	stateChanged := make(chan *StateChanged, 10)
+	conn.NotifyStateChange(stateChanged)
+	dropConnection(t, connectionName)
+	waitForConnectionOpen(t, stateChanged)
+
+	topology1 := ch1.TopologyConfiguration(false)
+	if _, ok := topology1.Queues[""]; !ok || len(topology1.Queues) != 1 {
+		t.Fatalf("Expected the queue to stay recorded as \"\", got %v", topology1.Queues)
+	}
+	if len(topology1.Bindings) != 1 || topology1.Bindings[0].Queue != "" {
+		t.Fatalf("Expected the binding to stay recorded on queue \"\", got %v", topology1.Bindings)
+	}
+	topology2 := ch2.TopologyConfiguration(false)
+	if len(topology2.Bindings) != 1 || topology2.Bindings[0].Queue != "" {
+		t.Fatalf("Expected the binding on the second channel to stay recorded on queue \"\", got %v", topology2.Bindings)
+	}
+
+	if err := ch1.Confirm(false); err != nil {
+		t.Fatalf("Confirm failed: %v", err)
+	}
+	confirmation, err := ch1.PublishWithDeferredConfirm("amq.direct", routingKey1, false, false, Publishing{Body: []byte("x")})
+	if err != nil {
+		t.Fatalf("Publish failed: %v", err)
+	}
+	if !confirmation.Wait() {
+		t.Fatalf("Publish was not confirmed")
+	}
+	deliveries, err := ch1.Consume("", "", true, false, false, false, nil)
+	if err != nil {
+		t.Fatalf("Consume failed: %v", err)
+	}
+	select {
+	case <-deliveries:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("Expected the message to be routed to the server-named queue after recovery")
 	}
 }

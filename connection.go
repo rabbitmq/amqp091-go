@@ -2485,6 +2485,10 @@ func filterTransientTopology(
 // pipeline (buffer goroutine + outer chan Delivery) that was wired up before the
 // connection dropped. This means the application's delivery channel remains valid
 // across reconnects without any intervention from the caller.
+//
+// Every entity is replayed with noWait=false: without a reply, a rejected
+// redeclare is never reported to OnTopologyEntityError and the broker's
+// asynchronous channel close restarts recovery in a loop.
 func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyRecoveryEntity, error) {
 	if !c.IsTopologyRecoveryEnabled() {
 		return nil, nil
@@ -2595,7 +2599,9 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 				Logger.Printf("skipping recovery of exchange %s on channel %d: changed by the application during recovery", ec.Name, chID)
 				continue
 			}
-			if err := ch.exchangeDeclare(ec); err != nil {
+			replay := ec
+			replay.NoWait = false
+			if err := ch.exchangeDeclare(replay); err != nil {
 				Logger.Printf("failed to recover exchange %s on channel %d: %v", ec.Name, chID, err)
 				e := TopologyRecoveryEntity{EntityType: TopologyEntityExchange, EntityName: ec.Name, ChannelID: chID, Err: err}
 				if cont, fatal := skipOrAbort(e); !cont {
@@ -2636,7 +2642,9 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 				continue
 			}
 
-			q, err := ch.queueDeclare(qc)
+			replay := qc
+			replay.NoWait = false
+			q, err := ch.queueDeclare(replay)
 			if err != nil {
 				Logger.Printf("failed to recover queue %s on channel %d: %v", qc.ActualName, chID, err)
 				e := TopologyRecoveryEntity{EntityType: TopologyEntityQueue, EntityName: qc.ActualName, ChannelID: chID, Err: err}
@@ -2644,6 +2652,12 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 					return skipped, fatal
 				}
 				ch.reopenIfClosed()
+				continue
+			}
+
+			// A server-named queue first declared with noWait is recorded as "",
+			// the name bindings and consumers use for it, so keep that record.
+			if qc.DeclaredName == "" && qc.ActualName == "" {
 				continue
 			}
 
@@ -2717,7 +2731,9 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 				Logger.Printf("skipping recovery of binding of queue %s to exchange %s on channel %d: changed by the application during recovery", b.Queue, b.Exchange, chID)
 				continue
 			}
-			if err := ch.queueBind(b); err != nil {
+			replay := b
+			replay.NoWait = false
+			if err := ch.queueBind(replay); err != nil {
 				Logger.Printf("failed to recover binding of queue %s to exchange %s on channel %d: %v", b.Queue, b.Exchange, chID, err)
 				e := TopologyRecoveryEntity{EntityType: TopologyEntityQueueBinding, EntityName: b.Queue, SecondaryName: b.Exchange, RoutingKey: b.Key, ChannelID: chID, Err: err}
 				if cont, fatal := skipOrAbort(e); !cont {
@@ -2739,7 +2755,9 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 				Logger.Printf("skipping recovery of exchange binding from %s to %s on channel %d: changed by the application during recovery", eb.Source, eb.Destination, chID)
 				continue
 			}
-			if err := ch.exchangeBind(eb); err != nil {
+			replay := eb
+			replay.NoWait = false
+			if err := ch.exchangeBind(replay); err != nil {
 				Logger.Printf("failed to recover exchange binding from %s to %s on channel %d: %v", eb.Source, eb.Destination, chID, err)
 				e := TopologyRecoveryEntity{EntityType: TopologyEntityExchangeBinding, EntityName: eb.Source, SecondaryName: eb.Destination, RoutingKey: eb.Key, ChannelID: chID, Err: err}
 				if cont, fatal := skipOrAbort(e); !cont {
@@ -2773,7 +2791,7 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 				NoLocal:     config.NoLocal,
 				NoAck:       config.AutoAck,
 				Exclusive:   config.Exclusive,
-				NoWait:      config.NoWait,
+				NoWait:      false,
 				Arguments:   config.Args,
 			}
 			res := &basicConsumeOk{}
