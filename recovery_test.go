@@ -3829,27 +3829,6 @@ func TestConnectionRecoveryStaleDeliveryTagAck(t *testing.T) {
 	}
 }
 
-// droppableDial returns a Config.Dial that remembers the latest socket, and a
-// drop function that closes it. Unlike dropConnection it does not wait for the
-// connection to show up in the management API, which takes several seconds.
-func droppableDial() (dial func(network, addr string) (net.Conn, error), drop func(t *testing.T)) {
-	var latest atomic.Pointer[net.Conn]
-	dial = func(network, addr string) (net.Conn, error) {
-		conn, err := DefaultDial(defaultConnectionTimeout)(network, addr)
-		if err == nil {
-			latest.Store(&conn)
-		}
-		return conn, err
-	}
-	drop = func(t *testing.T) {
-		t.Helper()
-		if err := (*latest.Load()).Close(); err != nil {
-			t.Fatalf("Closing the socket failed: %v", err)
-		}
-	}
-	return dial, drop
-}
-
 // TestConnectionRecoveryNoWaitRedeclareRejected verifies that when the
 // recovery-time redeclare of an entity originally declared with noWait is
 // rejected, it is reported through OnTopologyEntityError and the channel
@@ -3981,7 +3960,10 @@ func TestConnectionRecoveryNoWaitRedeclareRejected(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			dial, drop := droppableDial()
+			connectionName := "test-connection-recovery-nowait-rejected-" + strings.ReplaceAll(tc.name, " ", "-")
+			properties := NewConnectionProperties()
+			properties.SetClientConnectionName(connectionName)
+
 			// Hold the reconnect until the post-drop setup has reached the broker.
 			redial := make(chan struct{})
 			var releaseOnce sync.Once
@@ -3991,7 +3973,7 @@ func TestConnectionRecoveryNoWaitRedeclareRejected(t *testing.T) {
 				if dials.Add(1) > 1 {
 					<-redial
 				}
-				return dial(network, addr)
+				return DefaultDial(defaultConnectionTimeout)(network, addr)
 			}
 			var entityErrs atomic.Int32
 			reported := make(chan TopologyRecoveryEntity, 100)
@@ -4007,8 +3989,9 @@ func TestConnectionRecoveryNoWaitRedeclareRejected(t *testing.T) {
 						return true
 					},
 				},
-				Locale: defaultLocale,
-				Dial:   gatedDial,
+				Locale:     defaultLocale,
+				Properties: properties,
+				Dial:       gatedDial,
 			})
 			if err != nil {
 				t.Fatalf("DialConfig failed: %v", err)
@@ -4035,7 +4018,7 @@ func TestConnectionRecoveryNoWaitRedeclareRejected(t *testing.T) {
 			closes := ch.NotifyClose(make(chan *Error, 1000))
 			stateChanged := make(chan *StateChanged, 10)
 			conn.NotifyStateChange(stateChanged)
-			drop(t)
+			dropConnection(t, connectionName)
 			if tc.entityType == TopologyEntityConsumer {
 				if _, err := adminCh.QueueDelete(consumerQueue, false, false, false); err != nil {
 					t.Fatalf("admin QueueDelete failed: %v", err)
@@ -4060,8 +4043,7 @@ func TestConnectionRecoveryNoWaitRedeclareRejected(t *testing.T) {
 			for {
 				select {
 				case e := <-closes:
-					// FrameError is the close caused by drop.
-					if e != nil && e.Code != FrameError {
+					if e != nil && e.Code != ConnectionForced {
 						rejections++
 					}
 				case <-window:
@@ -4088,13 +4070,16 @@ func TestConnectionRecoveryNoWaitRedeclareRejected(t *testing.T) {
 // server-named queue first declared with noWait, whose name was never
 // recorded, leaves "" bindings on other channels alone.
 func TestConnectionRecoveryNoWaitServerNamedQueue(t *testing.T) {
-	dial, drop := droppableDial()
+	connectionName := "test-connection-recovery-nowait-server-named-queue"
+	properties := NewConnectionProperties()
+	properties.SetClientConnectionName(connectionName)
+
 	conn, err := DialConfig(amqpURL, Config{
 		Recovery: &Recovery{
 			ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 5, RetryInterval: 100 * time.Millisecond},
 		},
-		Locale: defaultLocale,
-		Dial:   dial,
+		Locale:     defaultLocale,
+		Properties: properties,
 	})
 	if err != nil {
 		t.Fatalf("DialConfig failed: %v", err)
@@ -4143,7 +4128,7 @@ func TestConnectionRecoveryNoWaitServerNamedQueue(t *testing.T) {
 
 	stateChanged := make(chan *StateChanged, 10)
 	conn.NotifyStateChange(stateChanged)
-	drop(t)
+	dropConnection(t, connectionName)
 	waitForConnectionOpen(t, stateChanged)
 
 	for _, b := range ch2.TopologyConfiguration(false).Bindings {
@@ -4175,14 +4160,17 @@ func TestConnectionRecoveryNoWaitServerNamedQueue(t *testing.T) {
 // "" binding of a server-named queue first declared with noWait is still
 // recovered after the second reconnect with TopologyRecoveryOnlyTransient.
 func TestConnectionRecoveryNoWaitServerNamedQueueTransient(t *testing.T) {
-	dial, drop := droppableDial()
+	connectionName := "test-connection-recovery-nowait-server-named-transient"
+	properties := NewConnectionProperties()
+	properties.SetClientConnectionName(connectionName)
+
 	conn, err := DialConfig(amqpURL, Config{
 		Recovery: &Recovery{
 			TopologyRecoveryMode: TopologyRecoveryOnlyTransient,
 			ReconnectionConfig:   &ReconnectionConfig{MaxRetryCount: 5, RetryInterval: 100 * time.Millisecond},
 		},
-		Locale: defaultLocale,
-		Dial:   dial,
+		Locale:     defaultLocale,
+		Properties: properties,
 	})
 	if err != nil {
 		t.Fatalf("DialConfig failed: %v", err)
@@ -4204,7 +4192,7 @@ func TestConnectionRecoveryNoWaitServerNamedQueueTransient(t *testing.T) {
 	stateChanged := make(chan *StateChanged, 20)
 	conn.NotifyStateChange(stateChanged)
 	for i := 0; i < 2; i++ {
-		drop(t)
+		dropConnection(t, connectionName)
 		waitForConnectionOpen(t, stateChanged)
 	}
 
@@ -4232,13 +4220,16 @@ func TestConnectionRecoveryNoWaitServerNamedQueueTransient(t *testing.T) {
 // TestConnectionRecoveryNoWaitServerNamedQueueDelete verifies that deleting a
 // server-named queue first declared with noWait forgets it after a recovery.
 func TestConnectionRecoveryNoWaitServerNamedQueueDelete(t *testing.T) {
-	dial, drop := droppableDial()
+	connectionName := "test-connection-recovery-nowait-server-named-delete"
+	properties := NewConnectionProperties()
+	properties.SetClientConnectionName(connectionName)
+
 	conn, err := DialConfig(amqpURL, Config{
 		Recovery: &Recovery{
 			ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 5, RetryInterval: 100 * time.Millisecond},
 		},
-		Locale: defaultLocale,
-		Dial:   dial,
+		Locale:     defaultLocale,
+		Properties: properties,
 	})
 	if err != nil {
 		t.Fatalf("DialConfig failed: %v", err)
@@ -4255,7 +4246,7 @@ func TestConnectionRecoveryNoWaitServerNamedQueueDelete(t *testing.T) {
 
 	stateChanged := make(chan *StateChanged, 20)
 	conn.NotifyStateChange(stateChanged)
-	drop(t)
+	dropConnection(t, connectionName)
 	waitForConnectionOpen(t, stateChanged)
 
 	if _, err := ch.QueueDelete("", false, false, false); err != nil {
