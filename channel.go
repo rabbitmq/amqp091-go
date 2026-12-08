@@ -105,6 +105,10 @@ type Channel struct {
 	// when recovery is enabled.
 	qosConfig atomic.Pointer[QosConfig]
 
+	// Offsets delivery tags across recoveries, since the broker restarts them at 1.
+	deliveryTagOffset  atomic.Uint64
+	maxSeenDeliveryTag atomic.Uint64
+
 	// Selects on any errors from shutdown during RPC
 	errors chan *Error
 
@@ -595,11 +599,18 @@ func (ch *Channel) dispatch(msg message) {
 		}
 
 	case *basicDeliver:
+		m.DeliveryTag = ch.adjustDeliveryTag(m.DeliveryTag)
 		ch.consumers.send(m.ConsumerTag, newDelivery(ch, m))
 		// TODO log failed consumer and close channel, this can happen when
 		// deliveries are in flight and a no-wait cancel has happened
 
 	default:
+		// Adjust here rather than in Get so that the offset of the session the
+		// message arrived on is used, even if recovery happens before Get returns.
+		if getOk, ok := m.(*basicGetOk); ok {
+			getOk.DeliveryTag = ch.adjustDeliveryTag(getOk.DeliveryTag)
+		}
+
 		ch.m.Lock()
 		closeCh := ch.close
 		rpc := ch.rpc
@@ -2100,6 +2111,9 @@ delivery.
 When autoAck is true, the server will automatically acknowledge this message so
 you don't have to.  But if you are unable to fully process this message before
 the channel or connection is closed, the message will not get requeued.
+
+With recovery enabled, the delivery tag of the returned delivery keeps
+increasing across recoveries instead of restarting at 1. See Channel.Ack.
 */
 func (ch *Channel) Get(queue string, autoAck bool) (msg Delivery, ok bool, err error) {
 	req := &basicGet{Queue: queue, NoAck: autoAck}
@@ -2263,14 +2277,30 @@ Channel.Consume or Channel.Get.
 Ack acknowledges all message received prior to the delivery tag when multiple
 is true.
 
+When recovery is enabled, delivery tags keep increasing across recoveries
+instead of restarting at 1. On an open channel, Ack returns nil without sending
+anything for a tag received before a recovery, because the server released
+those deliveries when the earlier channel session ended. The server requeues
+them, unless their queue was deleted, for example an exclusive or auto-delete
+queue.
+
 See also Delivery.Ack
 */
 func (ch *Channel) Ack(tag uint64, multiple bool) error {
 	ch.m.Lock()
 	defer ch.m.Unlock()
 
+	wireTag, ok := ch.wireDeliveryTag(tag)
+	if !ok {
+		if ch.IsClosed() {
+			return ErrClosed
+		}
+		Logger.Printf("Channel %d dropping basic.ack for pre-recovery delivery tag %d", ch.id, tag)
+		return nil
+	}
+
 	return ch.send(&basicAck{
-		DeliveryTag: tag,
+		DeliveryTag: wireTag,
 		Multiple:    multiple,
 	})
 }
@@ -2280,14 +2310,27 @@ Nack negatively acknowledges a delivery by its delivery tag.  Prefer this
 method to notify the server that you were not able to process this delivery and
 it must be redelivered or dropped.
 
+Like Ack, Nack returns nil on an open channel without sending anything for a
+tag received before a recovery, and requeue has no effect on such a delivery.
+See Ack for what the server does with it.
+
 See also Delivery.Nack
 */
 func (ch *Channel) Nack(tag uint64, multiple, requeue bool) error {
 	ch.m.Lock()
 	defer ch.m.Unlock()
 
+	wireTag, ok := ch.wireDeliveryTag(tag)
+	if !ok {
+		if ch.IsClosed() {
+			return ErrClosed
+		}
+		Logger.Printf("Channel %d dropping basic.nack for pre-recovery delivery tag %d", ch.id, tag)
+		return nil
+	}
+
 	return ch.send(&basicNack{
-		DeliveryTag: tag,
+		DeliveryTag: wireTag,
 		Multiple:    multiple,
 		Requeue:     requeue,
 	})
@@ -2298,14 +2341,27 @@ Reject negatively acknowledges a delivery by its delivery tag.  Prefer Nack
 over Reject when communicating with a RabbitMQ server because you can Nack
 multiple messages, reducing the amount of protocol messages to exchange.
 
+Like Ack, Reject returns nil on an open channel without sending anything for a
+tag received before a recovery, and requeue has no effect on such a delivery.
+See Ack for what the server does with it.
+
 See also Delivery.Reject
 */
 func (ch *Channel) Reject(tag uint64, requeue bool) error {
 	ch.m.Lock()
 	defer ch.m.Unlock()
 
+	wireTag, ok := ch.wireDeliveryTag(tag)
+	if !ok {
+		if ch.IsClosed() {
+			return ErrClosed
+		}
+		Logger.Printf("Channel %d dropping basic.reject for pre-recovery delivery tag %d", ch.id, tag)
+		return nil
+	}
+
 	return ch.send(&basicReject{
-		DeliveryTag: tag,
+		DeliveryTag: wireTag,
 		Requeue:     requeue,
 	})
 }
@@ -2634,9 +2690,38 @@ func (ch *Channel) resetState() {
 	ch.close = make(chan struct{})
 	ch.rpc = make(chan message)
 
+	ch.deliveryTagOffset.Add(ch.maxSeenDeliveryTag.Swap(0))
+
 	if ch.confirms != nil {
 		ch.confirms.reset()
 	}
+}
+
+// adjustDeliveryTag records a delivery tag received from the broker and
+// returns the tag exposed to the application.
+func (ch *Channel) adjustDeliveryTag(tag uint64) uint64 {
+	for {
+		maxSeen := ch.maxSeenDeliveryTag.Load()
+		if tag <= maxSeen || ch.maxSeenDeliveryTag.CompareAndSwap(maxSeen, tag) {
+			break
+		}
+	}
+	return tag + ch.deliveryTagOffset.Load()
+}
+
+// wireDeliveryTag returns the broker tag for an application delivery tag, or
+// false when the tag belongs to an earlier channel session. Tag 0 is passed
+// through unchanged because with multiple set it means all outstanding
+// deliveries.
+func (ch *Channel) wireDeliveryTag(tag uint64) (uint64, bool) {
+	if tag == 0 {
+		return 0, true
+	}
+	offset := ch.deliveryTagOffset.Load()
+	if tag <= offset {
+		return 0, false
+	}
+	return tag - offset, true
 }
 
 // TopologyConfiguration returns a cloned, read-only snapshot of topology tracked for recovery.
