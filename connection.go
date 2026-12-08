@@ -2656,14 +2656,8 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 			}
 
 			// A server-named queue first declared with noWait is recorded as "",
-			// the name bindings and consumers use for it. Keep that record and
-			// drop the one the redeclare added under the broker-assigned name.
+			// the name bindings and consumers use for it, so keep that record.
 			if qc.DeclaredName == "" && qc.ActualName == "" {
-				c.topologyM.Lock()
-				if connConfig, found := c.topologyConfiguration[chID]; found {
-					delete(connConfig.Queues, q.Name)
-				}
-				c.topologyM.Unlock()
 				continue
 			}
 
