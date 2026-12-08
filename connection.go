@@ -2485,6 +2485,10 @@ func filterTransientTopology(
 // pipeline (buffer goroutine + outer chan Delivery) that was wired up before the
 // connection dropped. This means the application's delivery channel remains valid
 // across reconnects without any intervention from the caller.
+//
+// Every entity is replayed with noWait=false: without a reply, a rejected
+// redeclare is never reported to OnTopologyEntityError and the broker's
+// asynchronous channel close restarts recovery in a loop.
 func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyRecoveryEntity, error) {
 	if !c.IsTopologyRecoveryEnabled() {
 		return nil, nil
@@ -2583,10 +2587,6 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 		}
 		return false, fmt.Errorf("%w", e)
 	}
-
-	// Replay every entity with noWait=false: without a reply, a rejected
-	// redeclare is never reported to OnTopologyEntityError and the broker's
-	// asynchronous channel close restarts recovery in a loop.
 
 	// 1. Recover exchanges across all channels.
 	for chID, config := range topologyMap {

@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -3981,6 +3982,17 @@ func TestConnectionRecoveryNoWaitRedeclareRejected(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dial, drop := droppableDial()
+			// Hold the reconnect until the post-drop setup has reached the broker.
+			redial := make(chan struct{})
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(redial) }) }
+			var dials atomic.Int32
+			gatedDial := func(network, addr string) (net.Conn, error) {
+				if dials.Add(1) > 1 {
+					<-redial
+				}
+				return dial(network, addr)
+			}
 			var entityErrs atomic.Int32
 			reported := make(chan TopologyRecoveryEntity, 100)
 			conn, err := DialConfig(amqpURL, Config{
@@ -3996,12 +4008,13 @@ func TestConnectionRecoveryNoWaitRedeclareRejected(t *testing.T) {
 					},
 				},
 				Locale: defaultLocale,
-				Dial:   dial,
+				Dial:   gatedDial,
 			})
 			if err != nil {
 				t.Fatalf("DialConfig failed: %v", err)
 			}
 			defer conn.Close()
+			defer release()
 
 			ch, err := conn.Channel()
 			if err != nil {
@@ -4028,6 +4041,7 @@ func TestConnectionRecoveryNoWaitRedeclareRejected(t *testing.T) {
 					t.Fatalf("admin QueueDelete failed: %v", err)
 				}
 			}
+			release()
 			waitForConnectionOpen(t, stateChanged)
 
 			select {
