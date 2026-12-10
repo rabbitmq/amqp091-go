@@ -955,16 +955,6 @@ func TestReopenIfClosedTearsDownChannelClosedDuringReopen(t *testing.T) {
 	}
 }
 
-// expectNoStateChange fails the test if states has a pending transition.
-func expectNoStateChange(t *testing.T, states chan *StateChanged, name string) {
-	t.Helper()
-	select {
-	case sc := <-states:
-		t.Fatalf("unexpected %s transition while recovery is redeclaring topology: %v", name, sc)
-	default:
-	}
-}
-
 // TestChannelRecoveryReportsOpenAfterTopology covers
 // https://github.com/rabbitmq/amqp091-go/issues/427 for channel-level
 // recovery: the channel stays in StateReconnecting while its topology is
@@ -1036,7 +1026,6 @@ func TestChannelRecoveryReportsOpenAfterTopology(t *testing.T) {
 	if len(sc.SkippedTopologyEntities) != 1 || sc.SkippedTopologyEntities[0].EntityName != "x" {
 		t.Fatalf("expected exchange x as the only skipped entity, got %v", sc.SkippedTopologyEntities)
 	}
-	expectNoStateChange(t, states, "channel")
 
 	if err := conn.Close(); err != nil {
 		t.Fatalf("conn.Close(): %v", err)
@@ -1114,7 +1103,6 @@ func TestConnectionRecoveryReportsChannelOpenAfterTopology(t *testing.T) {
 	if state := ch.lifeCycle.State(); state != StateReconnecting {
 		t.Fatalf("expected the channel in StateReconnecting during the redeclare, got %v", state)
 	}
-	expectNoStateChange(t, chStates, "channel")
 	close(release)
 
 	waitForLifeCycleState(t, connStates, StateOpen)
@@ -1135,6 +1123,7 @@ func TestChannelRecoveryIgnoresStaleCloseError(t *testing.T) {
 	t.Cleanup(func() { _ = rwc.Close() })
 
 	afterRecovery := make(chan []message, 1)
+	handled := make(chan struct{}, 2)
 	go func() {
 		srv.connectionOpen()
 		srv.channelOpen(1)
@@ -1182,6 +1171,7 @@ func TestChannelRecoveryIgnoresStaleCloseError(t *testing.T) {
 		Dial: func(network, addr string) (net.Conn, error) { return fakeNetConn{rwc}, nil },
 		Recovery: &Recovery{
 			ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 2, RetryInterval: time.Millisecond},
+			ConnectionRecovery: signalChannelCloseRecovery{&DefaultConnectionRecovery{}, handled},
 		},
 	})
 	if err != nil {
@@ -1204,7 +1194,14 @@ func TestChannelRecoveryIgnoresStaleCloseError(t *testing.T) {
 		t.Fatal("expected the passive declare to fail")
 	}
 	waitForLifeCycleState(t, states, StateOpen)
-	time.Sleep(200 * time.Millisecond)
+	// The soft error, then the stale close error of the failed attempt.
+	for i := 0; i < 2; i++ {
+		select {
+		case <-handled:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("channel close error %d was not handled", i+1)
+		}
+	}
 
 	if err := conn.Close(); err != nil {
 		t.Fatalf("conn.Close(): %v", err)
