@@ -2464,7 +2464,11 @@ func (ch *Channel) watchChannel() {
 // Reconnect initiates automatic channel recovery,
 // re-opens the AMQP channel with the same channel id and configuration,
 // and re-establishes all active publisher confirmations and consumer subscriptions.
-// The channel reaches StateOpen only once its topology has been recovered.
+// The channel reaches StateOpen only once topology recovery has finished with it,
+// even if topology recovery returns an error and leaves the channel open.
+// Reconnect does nothing on an open channel, so calling it again does not
+// retry a topology recovery that failed and left the channel open. Close the
+// channel and open a new one instead.
 func (ch *Channel) Reconnect() error {
 	reopened, err := ch.reconnectChannel()
 	if err != nil {
@@ -2482,15 +2486,16 @@ func (ch *Channel) Reconnect() error {
 		skippedTopologyEntities, err = ch.connection.Config.Recovery.TopologyRecovery.RecoverTopology(ch.connection, []*Channel{ch})
 		if err != nil {
 			Logger.Printf("Channel %d recovery topology error: %v", ch.id, err)
-			return err
 		}
 		for _, e := range skippedTopologyEntities {
 			Logger.Printf("Channel %d topology recovery skipped entity: %v", ch.id, e)
 		}
 	}
 
+	// A channel left open by a failed topology recovery is reported open too,
+	// so it doesn't stay in StateReconnecting if the caller doesn't close it.
 	ch.setRecovered(skippedTopologyEntities, false)
-	return nil
+	return err
 }
 
 // setRecovered moves a channel that recovery reopened to StateOpen, once
