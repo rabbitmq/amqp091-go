@@ -2495,8 +2495,9 @@ func (ch *Channel) Reconnect() error {
 
 // setRecovered moves a channel that recovery reopened to StateOpen, once
 // recovery no longer sends anything on it. It does nothing if the channel was
-// closed in the meantime. Holding ch.reconnecting orders it with Close() and
-// with a new reconnectChannel() after a later soft error.
+// closed in the meantime, or if Close() was called and is waiting for
+// ch.reconnecting. Holding ch.reconnecting orders it with Close() and with a
+// new reconnectChannel() after a later soft error.
 //
 // byConnection is false for channel-level recovery. It then also does nothing
 // unless the connection is open. If the connection dropped during channel
@@ -2507,7 +2508,7 @@ func (ch *Channel) setRecovered(skippedTopologyEntities []TopologyRecoveryEntity
 	ch.reconnecting.Lock()
 	defer ch.reconnecting.Unlock()
 
-	if ch.IsClosed() {
+	if ch.IsClosed() || ch.closeInit.Load() {
 		return
 	}
 	if !byConnection && ch.connection.lifeCycle.State() != StateOpen {
