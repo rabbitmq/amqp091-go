@@ -1894,7 +1894,7 @@ func (c *Connection) Reconnect() (err error) {
 			Logger.Printf("Connection recovery successful")
 		}
 		for _, ch := range reopened {
-			ch.setRecovered(skippedEntitiesOnChannel(skippedTopologyEntities, ch.id))
+			ch.setRecovered(skippedEntitiesOnChannel(skippedTopologyEntities, ch.id), true)
 		}
 		c.lifeCycle.setStateOpen(skippedTopologyEntities)
 		return nil
