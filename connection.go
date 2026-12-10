@@ -1716,6 +1716,10 @@ func (c *Connection) Reconnect() (err error) {
 		return nil
 	}
 
+	if !c.lifeCycle.setStateReconnecting() {
+		return ErrClosed
+	}
+
 	// resetState() below flips c.closed to false mid-attempt so open() and
 	// channel recovery can send frames on the new connection. If this attempt
 	// then fails or is aborted, leaving c.closed false would let a
@@ -1731,8 +1735,6 @@ func (c *Connection) Reconnect() (err error) {
 			c.closed.Store(true)
 		}
 	}()
-
-	c.lifeCycle.SetState(StateReconnecting, nil)
 
 	cancelCh := c.NotifyRecoveryCancel(make(chan struct{}))
 	c.setReconnectCancelListener(cancelCh)
@@ -1821,7 +1823,7 @@ func (c *Connection) Reconnect() (err error) {
 		// is set), leaving us to tear down the connection we just built for
 		// nothing: the open() handshake wasted, and the reader goroutine we just
 		// started immediately killed by closing the socket out from under it.
-		if c.closeInit {
+		if c.closeInit || c.lifeCycle.isClosing() {
 			c.m.Unlock()
 			c.closeM.Unlock()
 			c.destructorM.Unlock()
@@ -1863,6 +1865,14 @@ func (c *Connection) Reconnect() (err error) {
 				// dropped rather than failing the whole attempt.
 				if !c.closeRequested() && c.teardownChannelIfCloseInit(ch) {
 					Logger.Printf("Connection recovery skipped channel %d: closed by the application", ch.id)
+					err = nil
+					continue
+				}
+				// A channel whose own recovery gave up while this snapshot was
+				// taken is already torn down, and can't be reopened.
+				if !c.closeRequested() && ch.lifeCycle.isClosing() {
+					Logger.Printf("Connection recovery skipped channel %d: already closed", ch.id)
+					c.releaseChannel(ch)
 					err = nil
 					continue
 				}

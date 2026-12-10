@@ -2535,8 +2535,9 @@ func (ch *Channel) openChannelSession() (openSucceeded bool, err error) {
 	// both callers hold that mutex, so this check is the single point that
 	// keeps either from resurrecting a channel Close() already committed to
 	// closing. See reconnectChannel() for the analogous per-caller check this
-	// supersedes.
-	if ch.closeInit.Load() {
+	// supersedes. The lifecycle check also refuses a channel that a teardown,
+	// such as recovery giving up, has already closed.
+	if ch.closeInit.Load() || ch.lifeCycle.isClosing() {
 		return false, ErrClosed
 	}
 
@@ -2583,8 +2584,10 @@ func (ch *Channel) reopenIfClosed() {
 		return
 	}
 
+	if !ch.lifeCycle.setStateReconnecting() {
+		return
+	}
 	Logger.Printf("topology recovery: channel %d closed by broker soft error; reopening for remaining entities", ch.id)
-	ch.lifeCycle.SetState(StateReconnecting, nil)
 
 	// Make sure the channel id is registered before sending channel.open.
 	ch.connection.reregisterChannel(ch)
@@ -2635,7 +2638,9 @@ func (ch *Channel) reconnectChannel() (reopened bool, _ error) {
 		return false, nil
 	}
 
-	ch.lifeCycle.SetState(StateReconnecting, nil)
+	if !ch.lifeCycle.setStateReconnecting() {
+		return false, ErrClosed
+	}
 
 	cancelCh := ch.NotifyRecoveryCancel(make(chan struct{}))
 
