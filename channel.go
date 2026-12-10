@@ -2464,14 +2464,16 @@ func (ch *Channel) watchChannel() {
 // Reconnect initiates automatic channel recovery,
 // re-opens the AMQP channel with the same channel id and configuration,
 // and re-establishes all active publisher confirmations and consumer subscriptions.
+// The channel reaches StateOpen only once its topology has been recovered.
 func (ch *Channel) Reconnect() error {
 	if err := ch.reconnectChannel(); err != nil {
 		return err
 	}
 
-	// Recover topology for this channel
+	var skippedTopologyEntities []TopologyRecoveryEntity
 	if ch.connection.IsTopologyRecoveryEnabled() {
-		skippedTopologyEntities, err := ch.connection.Config.Recovery.TopologyRecovery.RecoverTopology(ch.connection, []*Channel{ch})
+		var err error
+		skippedTopologyEntities, err = ch.connection.Config.Recovery.TopologyRecovery.RecoverTopology(ch.connection, []*Channel{ch})
 		if err != nil {
 			Logger.Printf("Channel %d recovery topology error: %v", ch.id, err)
 			return err
@@ -2481,7 +2483,22 @@ func (ch *Channel) Reconnect() error {
 		}
 	}
 
+	ch.setRecovered(skippedTopologyEntities)
 	return nil
+}
+
+// setRecovered moves a channel that recovery reopened to StateOpen, once
+// recovery no longer sends anything on it. It does nothing if the channel was
+// closed in the meantime. Holding ch.reconnecting orders it with Close() and
+// with a new reconnectChannel() after a later soft error.
+func (ch *Channel) setRecovered(skippedTopologyEntities []TopologyRecoveryEntity) {
+	ch.reconnecting.Lock()
+	defer ch.reconnecting.Unlock()
+
+	if ch.IsClosed() {
+		return
+	}
+	ch.lifeCycle.setStateOpen(skippedTopologyEntities)
 }
 
 // openChannelSession resets client-side state, opens a fresh broker channel,
@@ -2557,22 +2574,19 @@ func (ch *Channel) reopenIfClosed() {
 			_ = ch.call(&channelClose{ReplyCode: replySuccess, ReplyText: "Topology recovery"}, &channelCloseOk{})
 		}
 		ch.setClosed()
-		return
 	}
-
-	ch.lifeCycle.SetState(StateOpen, nil)
 }
 
 // reconnectChannel opens a fresh channel on the broker and performs basic setup (QoS, Confirms).
-// It does NOT recover the channel's topology.
+// It does NOT recover the channel's topology, and leaves the channel in StateReconnecting:
+// the caller moves it to StateOpen with setRecovered once recovery is done with it.
 //
 // Applications must coordinate with in-progress recovery rather than calling into the
 // Channel unconditionally: register NotifyStateChange and hold off on new operations on
-// this Channel until state is StateOpen again. In order to reopen the channel, IsClosed()
-// will momentarily return false before the channel.open handshake actually completes — a
-// call made on this Channel in that window, without waiting for StateOpen, can interleave a
-// frame with the handshake and cause the broker to reject it as a protocol violation.
-// Waiting for StateOpen via NotifyStateChange before issuing new calls avoids this entirely.
+// this Channel until state is StateOpen again. IsClosed() returns false as soon as the
+// channel is being reopened, while recovery still sends channel.open, QoS, confirm and
+// topology frames on it. A call made in that window can interleave its frames with
+// recovery's, or take the reply to one of recovery's calls.
 func (ch *Channel) reconnectChannel() error {
 	if !ch.connection.IsRecoveryEnabled() {
 		return ErrClosed
@@ -2647,8 +2661,6 @@ func (ch *Channel) reconnectChannel() error {
 			continue
 		}
 
-		// Channel session is successfully opened!
-		ch.lifeCycle.SetState(StateOpen, nil)
 		return nil
 	}
 

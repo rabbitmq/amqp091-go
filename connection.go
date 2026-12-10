@@ -1893,6 +1893,9 @@ func (c *Connection) Reconnect() (err error) {
 		} else {
 			Logger.Printf("Connection recovery successful")
 		}
+		for _, ch := range reopened {
+			ch.setRecovered(skippedEntitiesOnChannel(skippedTopologyEntities, ch.id))
+		}
 		c.lifeCycle.setStateOpen(skippedTopologyEntities)
 		return nil
 	}
@@ -1903,6 +1906,16 @@ func (c *Connection) Reconnect() (err error) {
 	}
 
 	return err
+}
+
+func skippedEntitiesOnChannel(entities []TopologyRecoveryEntity, channelID uint16) []TopologyRecoveryEntity {
+	var onChannel []TopologyRecoveryEntity
+	for _, e := range entities {
+		if e.ChannelID == channelID {
+			onChannel = append(onChannel, e)
+		}
+	}
+	return onChannel
 }
 
 // resetState clears the shutdown flag and re-initializes the internal channels

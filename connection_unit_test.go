@@ -955,6 +955,178 @@ func TestReopenIfClosedTearsDownChannelClosedDuringReopen(t *testing.T) {
 	}
 }
 
+// expectNoStateChange fails the test if states has a pending transition.
+func expectNoStateChange(t *testing.T, states chan *StateChanged, name string) {
+	t.Helper()
+	select {
+	case sc := <-states:
+		t.Fatalf("unexpected %s transition while recovery is redeclaring topology: %v", name, sc)
+	default:
+	}
+}
+
+// TestChannelRecoveryReportsOpenAfterTopology covers
+// https://github.com/rabbitmq/amqp091-go/issues/427 for channel-level
+// recovery: the channel stays in StateReconnecting while its topology is
+// redeclared, a reopen after a rejected redeclare doesn't report it open, and
+// its StateOpen transition carries the skipped entity.
+func TestChannelRecoveryReportsOpenAfterTopology(t *testing.T) {
+	rwc, srv := newSession(t)
+	t.Cleanup(func() { _ = rwc.Close() })
+
+	redeclaring := make(chan struct{})
+	reject := make(chan struct{})
+	go func() {
+		srv.connectionOpen()
+		srv.channelOpen(1)
+		srv.recv(1, &exchangeDeclare{})
+		srv.send(1, &exchangeDeclareOk{})
+
+		srv.send(1, &channelClose{ReplyCode: PreconditionFailed, ReplyText: "test"})
+		srv.recv(1, &channelCloseOk{})
+		srv.channelOpen(1)
+		srv.recv(1, &exchangeDeclare{})
+		close(redeclaring)
+		<-reject
+		srv.send(1, &channelClose{ReplyCode: PreconditionFailed, ReplyText: "test"})
+		srv.recv(1, &channelCloseOk{})
+		srv.channelOpen(1)
+		srv.connectionClose()
+	}()
+
+	conn, err := DialConfig("amqp://guest:guest@localhost:5672/", Config{
+		Dial:     func(network, addr string) (net.Conn, error) { return fakeNetConn{rwc}, nil },
+		Recovery: &Recovery{},
+	})
+	if err != nil {
+		t.Fatalf("DialConfig: %v", err)
+	}
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel: %v", err)
+	}
+	if err := ch.ExchangeDeclare("x", "direct", false, false, false, false, nil); err != nil {
+		t.Fatalf("ExchangeDeclare: %v", err)
+	}
+	states := make(chan *StateChanged, 10)
+	ch.NotifyStateChange(states)
+
+	select {
+	case <-redeclaring:
+	case <-time.After(5 * time.Second):
+		t.Fatal("channel recovery did not redeclare the exchange")
+	}
+	if got := waitForLifeCycleState(t, states, StateReconnecting); got != StateReconnecting {
+		t.Fatalf("expected StateReconnecting, got %v", got)
+	}
+	if state := ch.lifeCycle.State(); state != StateReconnecting {
+		t.Fatalf("expected the channel in StateReconnecting during the redeclare, got %v", state)
+	}
+	close(reject)
+
+	var sc *StateChanged
+	select {
+	case sc = <-states:
+	case <-time.After(5 * time.Second):
+		t.Fatal("channel did not reach StateOpen")
+	}
+	if sc.From != StateReconnecting || sc.To != StateOpen {
+		t.Fatalf("expected StateReconnecting→StateOpen, got %v", sc)
+	}
+	if len(sc.SkippedTopologyEntities) != 1 || sc.SkippedTopologyEntities[0].EntityName != "x" {
+		t.Fatalf("expected exchange x as the only skipped entity, got %v", sc.SkippedTopologyEntities)
+	}
+	expectNoStateChange(t, states, "channel")
+
+	if err := conn.Close(); err != nil {
+		t.Fatalf("conn.Close(): %v", err)
+	}
+}
+
+// TestConnectionRecoveryReportsChannelOpenAfterTopology covers
+// https://github.com/rabbitmq/amqp091-go/issues/427 for connection-level
+// recovery: a reopened channel stays in StateReconnecting until topology
+// recovery is done, and reaches StateOpen before the connection does.
+func TestConnectionRecoveryReportsChannelOpenAfterTopology(t *testing.T) {
+	rwc1, srv1 := newSession(t)
+	rwc2, srv2 := newSession(t)
+	t.Cleanup(func() {
+		_ = rwc1.Close()
+		_ = rwc2.Close()
+	})
+
+	var dials atomic.Int32
+	dial := func(network, addr string) (net.Conn, error) {
+		if dials.Add(1) == 1 {
+			return fakeNetConn{rwc1}, nil
+		}
+		return fakeNetConn{rwc2}, nil
+	}
+
+	go func() {
+		srv1.connectionOpen()
+		srv1.channelOpen(1)
+		srv1.recv(1, &exchangeDeclare{})
+		srv1.send(1, &exchangeDeclareOk{})
+	}()
+
+	conn, err := DialConfig("amqp://guest:guest@localhost:5672/", Config{
+		Dial: dial,
+		Recovery: &Recovery{
+			ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 2, RetryInterval: time.Millisecond},
+		},
+	})
+	if err != nil {
+		t.Fatalf("DialConfig: %v", err)
+	}
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel: %v", err)
+	}
+	if err := ch.ExchangeDeclare("x", "direct", false, false, false, false, nil); err != nil {
+		t.Fatalf("ExchangeDeclare: %v", err)
+	}
+	connStates := make(chan *StateChanged, 10)
+	conn.NotifyStateChange(connStates)
+	chStates := make(chan *StateChanged, 10)
+	ch.NotifyStateChange(chStates)
+
+	redeclaring := make(chan struct{})
+	release := make(chan struct{})
+	go func() {
+		srv2.connectionOpen()
+		srv2.channelOpen(1)
+		srv2.recv(1, &exchangeDeclare{})
+		close(redeclaring)
+		<-release
+		srv2.send(1, &exchangeDeclareOk{})
+		srv2.connectionClose()
+	}()
+	_ = srv1.S.Close()
+
+	select {
+	case <-redeclaring:
+	case <-time.After(5 * time.Second):
+		t.Fatal("connection recovery did not redeclare the exchange")
+	}
+	waitForLifeCycleState(t, connStates, StateReconnecting)
+	waitForLifeCycleState(t, chStates, StateReconnecting)
+	if state := ch.lifeCycle.State(); state != StateReconnecting {
+		t.Fatalf("expected the channel in StateReconnecting during the redeclare, got %v", state)
+	}
+	expectNoStateChange(t, chStates, "channel")
+	close(release)
+
+	waitForLifeCycleState(t, connStates, StateOpen)
+	if state := ch.lifeCycle.State(); state != StateOpen {
+		t.Fatalf("expected the channel in StateOpen once the connection is, got %v", state)
+	}
+
+	if err := conn.Close(); err != nil {
+		t.Fatalf("conn.Close(): %v", err)
+	}
+}
+
 type ignoreChannelCloseRecovery struct{ *DefaultConnectionRecovery }
 
 func (ignoreChannelCloseRecovery) OnChannelClose(*Channel, *Error) {}

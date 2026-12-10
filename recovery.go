@@ -265,6 +265,8 @@ type Recovery struct {
 	// Skipped-entity errors are collected and delivered to NotifyStateChange listeners
 	// in the SkippedTopologyEntities field of the StateReconnecting→StateOpen transition, so the
 	// application can observe what was not restored even on an otherwise successful reconnect.
+	// A channel's transition carries the entities skipped on that channel. A channel and the
+	// connection reach StateOpen only after their topology, including consumers, is recovered.
 	//
 	// Default: nil — entity is skipped on failure and recovery continues (same as returning true).
 	OnTopologyEntityError func(conn *Connection, e TopologyRecoveryEntity) bool
