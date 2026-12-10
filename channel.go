@@ -2466,13 +2466,19 @@ func (ch *Channel) watchChannel() {
 // and re-establishes all active publisher confirmations and consumer subscriptions.
 // The channel reaches StateOpen only once its topology has been recovered.
 func (ch *Channel) Reconnect() error {
-	if err := ch.reconnectChannel(); err != nil {
+	reopened, err := ch.reconnectChannel()
+	if err != nil {
 		return err
+	}
+	// The channel is already open, for example when the close error of a
+	// failed attempt is handled after a later attempt succeeded. Replaying its
+	// topology now would race the application's own calls.
+	if !reopened {
+		return nil
 	}
 
 	var skippedTopologyEntities []TopologyRecoveryEntity
 	if ch.connection.IsTopologyRecoveryEnabled() {
-		var err error
 		skippedTopologyEntities, err = ch.connection.Config.Recovery.TopologyRecovery.RecoverTopology(ch.connection, []*Channel{ch})
 		if err != nil {
 			Logger.Printf("Channel %d recovery topology error: %v", ch.id, err)
@@ -2578,6 +2584,7 @@ func (ch *Channel) reopenIfClosed() {
 }
 
 // reconnectChannel opens a fresh channel on the broker and performs basic setup (QoS, Confirms).
+// reopened is false when the channel was already open, so there is nothing to recover.
 // It does NOT recover the channel's topology, and leaves the channel in StateReconnecting:
 // the caller moves it to StateOpen with setRecovered once recovery is done with it.
 //
@@ -2587,9 +2594,9 @@ func (ch *Channel) reopenIfClosed() {
 // channel is being reopened, while recovery still sends channel.open, QoS, confirm and
 // topology frames on it. A call made in that window can interleave its frames with
 // recovery's, or take the reply to one of recovery's calls.
-func (ch *Channel) reconnectChannel() error {
+func (ch *Channel) reconnectChannel() (reopened bool, _ error) {
 	if !ch.connection.IsRecoveryEnabled() {
-		return ErrClosed
+		return false, ErrClosed
 	}
 
 	ch.reconnecting.Lock()
@@ -2606,11 +2613,11 @@ func (ch *Channel) reconnectChannel() error {
 	// instead of returning immediately. See Connection.Reconnect() for the
 	// analogous connection-level race.
 	if ch.closeInit.Load() {
-		return ErrClosed
+		return false, ErrClosed
 	}
 
 	if !ch.IsClosed() {
-		return nil
+		return false, nil
 	}
 
 	ch.lifeCycle.SetState(StateReconnecting, nil)
@@ -2626,7 +2633,7 @@ func (ch *Channel) reconnectChannel() error {
 		select {
 		case <-cancelCh:
 			Logger.Printf("Channel %d recovery aborted: channel closed.", ch.id)
-			return ErrClosed
+			return false, ErrClosed
 		default:
 		}
 
@@ -2638,7 +2645,7 @@ func (ch *Channel) reconnectChannel() error {
 			select {
 			case <-cancelCh:
 				Logger.Printf("Channel %d recovery aborted: channel closed during backoff.", ch.id)
-				return ErrClosed
+				return false, ErrClosed
 			case <-time.After(ch.connection.RetryInterval() + jitter):
 			}
 		}
@@ -2661,12 +2668,12 @@ func (ch *Channel) reconnectChannel() error {
 			continue
 		}
 
-		return nil
+		return true, nil
 	}
 
 	Logger.Printf("Channel %d recovery exhausted all %d retries", ch.id, ch.connection.MaxRetryCount())
 	ch.setClosed()
-	return err
+	return false, err
 }
 
 func (ch *Channel) setupChannelBasic() error {

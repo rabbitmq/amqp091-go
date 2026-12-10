@@ -1858,7 +1858,7 @@ func (c *Connection) Reconnect() (err error) {
 		// Phase 1: Reconnect and open all channel sessions, apply QoS and Confirms
 		reopened := make([]*Channel, 0, len(channels))
 		for _, ch := range channels {
-			if err = ch.reconnectChannel(); err != nil {
+			if _, err = ch.reconnectChannel(); err != nil {
 				// A channel closed by the application during recovery is
 				// dropped rather than failing the whole attempt.
 				if !c.closeRequested() && c.teardownChannelIfCloseInit(ch) {

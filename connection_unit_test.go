@@ -1127,6 +1127,98 @@ func TestConnectionRecoveryReportsChannelOpenAfterTopology(t *testing.T) {
 	}
 }
 
+// TestChannelRecoveryIgnoresStaleCloseError checks that the close error of a
+// failed channel recovery attempt, handled after a later attempt reopened the
+// channel, doesn't replay the channel's topology once it is open.
+func TestChannelRecoveryIgnoresStaleCloseError(t *testing.T) {
+	rwc, srv := newSession(t)
+	t.Cleanup(func() { _ = rwc.Close() })
+
+	afterRecovery := make(chan []message, 1)
+	go func() {
+		srv.connectionOpen()
+		srv.channelOpen(1)
+		srv.recv(1, &basicQos{})
+		srv.send(1, &basicQosOk{})
+		srv.recv(1, &exchangeDeclare{})
+		srv.send(1, &exchangeDeclareOk{})
+		srv.recv(1, &queueDeclare{})
+		srv.send(1, &channelClose{ReplyCode: NotFound, ReplyText: "NOT_FOUND - no queue"})
+		srv.recv(1, &channelCloseOk{})
+
+		// The first attempt fails while restoring QoS. Its close error waits
+		// in watchChannel's listener while recovery retries.
+		srv.channelOpen(1)
+		srv.recv(1, &basicQos{})
+		srv.send(1, &channelClose{ReplyCode: NotFound, ReplyText: "NOT_FOUND - simulated"})
+		srv.recv(1, &channelCloseOk{})
+
+		srv.channelOpen(1)
+		srv.recv(1, &basicQos{})
+		srv.send(1, &basicQosOk{})
+		srv.recv(1, &exchangeDeclare{})
+		srv.send(1, &exchangeDeclareOk{})
+
+		var methods []message
+		for {
+			f, err := srv.r.ReadFrame()
+			if err != nil {
+				break
+			}
+			mf, ok := f.(*methodFrame)
+			if !ok {
+				continue
+			}
+			if _, ok := mf.Method.(*connectionClose); ok {
+				srv.send(0, &connectionCloseOk{})
+				break
+			}
+			methods = append(methods, mf.Method)
+		}
+		afterRecovery <- methods
+	}()
+
+	conn, err := DialConfig("amqp://guest:guest@localhost:5672/", Config{
+		Dial: func(network, addr string) (net.Conn, error) { return fakeNetConn{rwc}, nil },
+		Recovery: &Recovery{
+			ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 2, RetryInterval: time.Millisecond},
+		},
+	})
+	if err != nil {
+		t.Fatalf("DialConfig: %v", err)
+	}
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel: %v", err)
+	}
+	if err := ch.Qos(10, 0, false); err != nil {
+		t.Fatalf("Qos: %v", err)
+	}
+	if err := ch.ExchangeDeclare("x", "direct", false, false, false, false, nil); err != nil {
+		t.Fatalf("ExchangeDeclare: %v", err)
+	}
+	states := make(chan *StateChanged, 10)
+	ch.NotifyStateChange(states)
+
+	if _, err := ch.QueueDeclarePassive("missing", false, false, false, false, nil); err == nil {
+		t.Fatal("expected the passive declare to fail")
+	}
+	waitForLifeCycleState(t, states, StateOpen)
+	time.Sleep(200 * time.Millisecond)
+
+	if err := conn.Close(); err != nil {
+		t.Fatalf("conn.Close(): %v", err)
+	}
+	select {
+	case methods := <-afterRecovery:
+		if len(methods) != 0 {
+			t.Fatalf("expected nothing sent on the channel after it was recovered, got %d methods starting with %T", len(methods), methods[0])
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server did not receive connection.close")
+	}
+}
+
 type ignoreChannelCloseRecovery struct{ *DefaultConnectionRecovery }
 
 func (ignoreChannelCloseRecovery) OnChannelClose(*Channel, *Error) {}
