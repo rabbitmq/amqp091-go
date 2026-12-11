@@ -90,6 +90,11 @@ type lifeCycle struct {
 	state     LifeCycleState   // The current state of the connection or channel.
 	listeners []*stateListener // The registered state change listeners.
 	mutex     *sync.Mutex      // The mutex to protect the state changes.
+	// closing is set by the first transition to StateClosing or StateClosed.
+	// From then on the only transition allowed is StateClosing to StateClosed,
+	// so a closed connection or channel never reports StateOpen or
+	// StateReconnecting again.
+	closing bool
 }
 
 func newLifeCycle() *lifeCycle {
@@ -105,29 +110,30 @@ func (l *lifeCycle) State() LifeCycleState {
 	return l.state
 }
 
+// isClosing reports whether the connection or channel has started closing for
+// good, so it can't be reopened.
+func (l *lifeCycle) isClosing() bool {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	return l.closing
+}
+
 func (l *lifeCycle) SetState(value LifeCycleState, err error) {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
-	if l.state == value {
-		return
-	}
+	l.transition(value, err, nil)
+}
 
-	oldState := l.state
-	l.state = value
-
-	sc := &StateChanged{
-		From: oldState,
-		To:   value,
-		Err:  err,
+// setStateReconnecting starts a recovery. It returns false, without a
+// transition, once the connection or channel has started closing.
+func (l *lifeCycle) setStateReconnecting() bool {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	if l.closing {
+		return false
 	}
-
-	for _, listener := range l.listeners {
-		listener.enqueue(sc)
-		if !listener.sending {
-			listener.sending = true
-			go l.deliverToListener(listener)
-		}
-	}
+	l.transition(StateReconnecting, nil, nil)
+	return true
 }
 
 // setStateOpen ends a recovery: it transitions from StateReconnecting to
@@ -139,15 +145,32 @@ func (l *lifeCycle) setStateOpen(skippedTopologyEntities []TopologyRecoveryEntit
 	if l.state != StateReconnecting {
 		return
 	}
-	oldState := l.state
-	l.state = StateOpen
+	l.transition(StateOpen, nil, skippedTopologyEntities)
+}
+
+// transition moves to value and notifies the listeners, unless the move is
+// not allowed. The caller must hold l.mutex.
+func (l *lifeCycle) transition(value LifeCycleState, err error, skippedTopologyEntities []TopologyRecoveryEntity) {
+	if l.closing && (l.state != StateClosing || value != StateClosed) {
+		return
+	}
+	if value == StateClosing || value == StateClosed {
+		l.closing = true
+	}
+	if l.state == value {
+		return
+	}
+
 	sc := &StateChanged{
-		From: oldState,
-		To:   StateOpen,
+		From: l.state,
+		To:   value,
+		Err:  err,
 	}
 	if len(skippedTopologyEntities) != 0 {
 		sc.SkippedTopologyEntities = skippedTopologyEntities
 	}
+	l.state = value
+
 	for _, listener := range l.listeners {
 		listener.enqueue(sc)
 		if !listener.sending {
