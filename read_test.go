@@ -924,3 +924,30 @@ func TestReadFrameRejectsMethodFramePaddingBytes(t *testing.T) {
 		t.Fatalf("expected ErrFrame, got frame=%T err=%v", f, err)
 	}
 }
+
+func TestReadFieldLongLongIntL(t *testing.T) {
+	testCases := []struct {
+		name     string
+		encoded  []byte
+		expected any
+	}{
+		{name: "positive", encoded: []byte{'L', 0x00, 0x00, 0x00, 0x01, 0x2a, 0x05, 0xf2, 0x00}, expected: int64(5000000000)},
+		{name: "negative", encoded: []byte{'L', 0xff, 0xff, 0xff, 0xfe, 0xd5, 0xfa, 0x0e, 0x00}, expected: int64(-5000000000)},
+		{name: "min", encoded: []byte{'L', 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, expected: int64(math.MinInt64)},
+		{name: "in array", encoded: []byte{'A', 0x00, 0x00, 0x00, 0x09, 'L', 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, expected: []any{int64(-1)}},
+		{name: "in table", encoded: []byte{'F', 0x00, 0x00, 0x00, 0x0b, 0x01, 'n', 'L', 0x00, 0x00, 0x00, 0x01, 0x2a, 0x05, 0xf2, 0x00}, expected: Table{"n": int64(5000000000)}},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			value, err := readField(bytes.NewReader(tc.encoded))
+			if err != nil {
+				t.Fatalf("expected no error, got: %v", err)
+			}
+
+			if !reflect.DeepEqual(tc.expected, value) {
+				t.Fatalf("expected %#v (%T), got %#v (%T)", tc.expected, tc.expected, value, value)
+			}
+		})
+	}
+}
