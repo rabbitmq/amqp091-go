@@ -995,11 +995,11 @@ func TestChannelRecoveryReportsOpenAfterTopology(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Channel: %v", err)
 	}
+	states := make(chan *StateChanged, 10)
+	ch.NotifyStateChange(states)
 	if err := ch.ExchangeDeclare("x", "direct", false, false, false, false, nil); err != nil {
 		t.Fatalf("ExchangeDeclare: %v", err)
 	}
-	states := make(chan *StateChanged, 10)
-	ch.NotifyStateChange(states)
 
 	select {
 	case <-redeclaring:
