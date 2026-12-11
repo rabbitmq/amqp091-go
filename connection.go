@@ -1858,7 +1858,7 @@ func (c *Connection) Reconnect() (err error) {
 		// Phase 1: Reconnect and open all channel sessions, apply QoS and Confirms
 		reopened := make([]*Channel, 0, len(channels))
 		for _, ch := range channels {
-			if err = ch.reconnectChannel(); err != nil {
+			if _, err = ch.reconnectChannel(); err != nil {
 				// A channel closed by the application during recovery is
 				// dropped rather than failing the whole attempt.
 				if !c.closeRequested() && c.teardownChannelIfCloseInit(ch) {
@@ -1893,6 +1893,9 @@ func (c *Connection) Reconnect() (err error) {
 		} else {
 			Logger.Printf("Connection recovery successful")
 		}
+		for _, ch := range reopened {
+			ch.setRecovered(skippedEntitiesOnChannel(skippedTopologyEntities, ch.id), true)
+		}
 		c.lifeCycle.setStateOpen(skippedTopologyEntities)
 		return nil
 	}
@@ -1903,6 +1906,16 @@ func (c *Connection) Reconnect() (err error) {
 	}
 
 	return err
+}
+
+func skippedEntitiesOnChannel(entities []TopologyRecoveryEntity, channelID uint16) []TopologyRecoveryEntity {
+	var onChannel []TopologyRecoveryEntity
+	for _, e := range entities {
+		if e.ChannelID == channelID {
+			onChannel = append(onChannel, e)
+		}
+	}
+	return onChannel
 }
 
 // resetState clears the shutdown flag and re-initializes the internal channels

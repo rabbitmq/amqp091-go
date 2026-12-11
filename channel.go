@@ -2464,24 +2464,62 @@ func (ch *Channel) watchChannel() {
 // Reconnect initiates automatic channel recovery,
 // re-opens the AMQP channel with the same channel id and configuration,
 // and re-establishes all active publisher confirmations and consumer subscriptions.
+// The channel reaches StateOpen only once topology recovery has finished with it,
+// even if topology recovery returns an error and leaves the channel open.
+// Reconnect does nothing on an open channel, so calling it again does not
+// retry a topology recovery that failed and left the channel open. Close the
+// channel and open a new one instead.
 func (ch *Channel) Reconnect() error {
-	if err := ch.reconnectChannel(); err != nil {
+	reopened, err := ch.reconnectChannel()
+	if err != nil {
 		return err
 	}
+	// The channel is already open, for example when the close error of a
+	// failed attempt is handled after a later attempt succeeded. Replaying its
+	// topology now would race the application's own calls.
+	if !reopened {
+		return nil
+	}
 
-	// Recover topology for this channel
+	var skippedTopologyEntities []TopologyRecoveryEntity
 	if ch.connection.IsTopologyRecoveryEnabled() {
-		skippedTopologyEntities, err := ch.connection.Config.Recovery.TopologyRecovery.RecoverTopology(ch.connection, []*Channel{ch})
+		skippedTopologyEntities, err = ch.connection.Config.Recovery.TopologyRecovery.RecoverTopology(ch.connection, []*Channel{ch})
 		if err != nil {
 			Logger.Printf("Channel %d recovery topology error: %v", ch.id, err)
-			return err
 		}
 		for _, e := range skippedTopologyEntities {
 			Logger.Printf("Channel %d topology recovery skipped entity: %v", ch.id, e)
 		}
 	}
 
-	return nil
+	// A channel left open by a failed topology recovery is reported open too,
+	// so it doesn't stay in StateReconnecting if the caller doesn't close it.
+	ch.setRecovered(skippedTopologyEntities, false)
+	return err
+}
+
+// setRecovered moves a channel that recovery reopened to StateOpen, once
+// recovery no longer sends anything on it. It does nothing if the channel was
+// closed in the meantime, or if Close() was called and is waiting for
+// ch.reconnecting. Holding ch.reconnecting orders it with Close() and with a
+// new reconnectChannel() after a later soft error.
+//
+// byConnection is false for channel-level recovery. It then also does nothing
+// unless the connection is open. If the connection dropped during channel
+// recovery, connection recovery reports the channel open once it has
+// recovered the channel's topology. If the connection is closing, it closes
+// the channel.
+func (ch *Channel) setRecovered(skippedTopologyEntities []TopologyRecoveryEntity, byConnection bool) {
+	ch.reconnecting.Lock()
+	defer ch.reconnecting.Unlock()
+
+	if ch.IsClosed() || ch.closeInit.Load() {
+		return
+	}
+	if !byConnection && ch.connection.lifeCycle.State() != StateOpen {
+		return
+	}
+	ch.lifeCycle.setStateOpen(skippedTopologyEntities)
 }
 
 // openChannelSession resets client-side state, opens a fresh broker channel,
@@ -2557,25 +2595,23 @@ func (ch *Channel) reopenIfClosed() {
 			_ = ch.call(&channelClose{ReplyCode: replySuccess, ReplyText: "Topology recovery"}, &channelCloseOk{})
 		}
 		ch.setClosed()
-		return
 	}
-
-	ch.lifeCycle.SetState(StateOpen, nil)
 }
 
 // reconnectChannel opens a fresh channel on the broker and performs basic setup (QoS, Confirms).
-// It does NOT recover the channel's topology.
+// reopened is false when the channel was already open, so there is nothing to recover.
+// It does NOT recover the channel's topology, and leaves the channel in StateReconnecting:
+// the caller moves it to StateOpen with setRecovered once recovery is done with it.
 //
 // Applications must coordinate with in-progress recovery rather than calling into the
 // Channel unconditionally: register NotifyStateChange and hold off on new operations on
-// this Channel until state is StateOpen again. In order to reopen the channel, IsClosed()
-// will momentarily return false before the channel.open handshake actually completes — a
-// call made on this Channel in that window, without waiting for StateOpen, can interleave a
-// frame with the handshake and cause the broker to reject it as a protocol violation.
-// Waiting for StateOpen via NotifyStateChange before issuing new calls avoids this entirely.
-func (ch *Channel) reconnectChannel() error {
+// this Channel until state is StateOpen again. IsClosed() returns false as soon as the
+// channel is being reopened, while recovery still sends channel.open, QoS, confirm and
+// topology frames on it. A call made in that window can interleave its frames with
+// recovery's, or take the reply to one of recovery's calls.
+func (ch *Channel) reconnectChannel() (reopened bool, _ error) {
 	if !ch.connection.IsRecoveryEnabled() {
-		return ErrClosed
+		return false, ErrClosed
 	}
 
 	ch.reconnecting.Lock()
@@ -2592,11 +2628,11 @@ func (ch *Channel) reconnectChannel() error {
 	// instead of returning immediately. See Connection.Reconnect() for the
 	// analogous connection-level race.
 	if ch.closeInit.Load() {
-		return ErrClosed
+		return false, ErrClosed
 	}
 
 	if !ch.IsClosed() {
-		return nil
+		return false, nil
 	}
 
 	ch.lifeCycle.SetState(StateReconnecting, nil)
@@ -2612,7 +2648,7 @@ func (ch *Channel) reconnectChannel() error {
 		select {
 		case <-cancelCh:
 			Logger.Printf("Channel %d recovery aborted: channel closed.", ch.id)
-			return ErrClosed
+			return false, ErrClosed
 		default:
 		}
 
@@ -2624,7 +2660,7 @@ func (ch *Channel) reconnectChannel() error {
 			select {
 			case <-cancelCh:
 				Logger.Printf("Channel %d recovery aborted: channel closed during backoff.", ch.id)
-				return ErrClosed
+				return false, ErrClosed
 			case <-time.After(ch.connection.RetryInterval() + jitter):
 			}
 		}
@@ -2647,14 +2683,12 @@ func (ch *Channel) reconnectChannel() error {
 			continue
 		}
 
-		// Channel session is successfully opened!
-		ch.lifeCycle.SetState(StateOpen, nil)
-		return nil
+		return true, nil
 	}
 
 	Logger.Printf("Channel %d recovery exhausted all %d retries", ch.id, ch.connection.MaxRetryCount())
 	ch.setClosed()
-	return err
+	return false, err
 }
 
 func (ch *Channel) setupChannelBasic() error {

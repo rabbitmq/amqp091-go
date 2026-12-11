@@ -130,12 +130,13 @@ func (l *lifeCycle) SetState(value LifeCycleState, err error) {
 	}
 }
 
-// setStateOpen transitions to StateOpen and attaches any topology entities that
-// were skipped during recovery. Called only from Connection.Reconnect.
+// setStateOpen ends a recovery: it transitions from StateReconnecting to
+// StateOpen and attaches any topology entities that were skipped. From any
+// other state it does nothing, so a close during recovery is not undone.
 func (l *lifeCycle) setStateOpen(skippedTopologyEntities []TopologyRecoveryEntity) {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
-	if l.state == StateOpen {
+	if l.state != StateReconnecting {
 		return
 	}
 	oldState := l.state

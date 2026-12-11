@@ -357,7 +357,10 @@ func TestReconnectChannelAbortsWhenCloseWonTheRace(t *testing.T) {
 	ch.reconnecting.Lock()
 
 	reconnectDone := make(chan error, 1)
-	go func() { reconnectDone <- ch.reconnectChannel() }()
+	go func() {
+		_, err := ch.reconnectChannel()
+		reconnectDone <- err
+	}()
 
 	// Give the goroutine time to pass the top check and start blocking on
 	// ch.reconnecting.
