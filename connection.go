@@ -480,8 +480,9 @@ secrets have an expiration date and need to be renewed, like OAuth 2 tokens.
 It returns an error if the operation is not successful, or if the connection is closed.
 
 Once the server accepts the new secret, connection recovery uses it as the
-password of any PlainAuth or AMQPlainAuth. A custom Authentication is left
-unchanged and has to supply the new secret itself.
+password of any PlainAuth or AMQPlainAuth, so it has to be valid for logging
+in. A custom Authentication is left unchanged and has to supply the new secret
+itself.
 */
 func (c *Connection) UpdateSecret(newSecret, reason string) error {
 	if c.IsClosed() {
