@@ -4129,3 +4129,46 @@ func TestConnectionRecoveryNoWaitServerNamedQueue(t *testing.T) {
 		t.Fatalf("Expected the message to be routed to the server-named queue after recovery")
 	}
 }
+
+// TestConnectionRecoveryUsesUpdatedSecret rotates a user's password, hands the
+// new one to UpdateSecret and drops the connection: recovery has to log in
+// with the new password.
+func TestConnectionRecoveryUsesUpdatedSecret(t *testing.T) {
+	const user = "test-recovery-updated-secret"
+	ctl := func(args ...string) {
+		t.Helper()
+		if err := rabbitmqctl(t, args...); err != nil {
+			t.Fatalf("rabbitmqctl %v: %v", args, err)
+		}
+	}
+	ctl("add_user", user, "old-secret")
+	t.Cleanup(func() { _ = rabbitmqctl(t, "delete_user", user) })
+	ctl("set_permissions", user, ".*", ".*", ".*")
+
+	uri, err := ParseURI(amqpURL)
+	if err != nil {
+		t.Fatalf("ParseURI failed: %v", err)
+	}
+	conn, err := DialConfig(amqpURL, Config{
+		SASL: []Authentication{&PlainAuth{Username: user, Password: "old-secret"}},
+		Recovery: &Recovery{
+			ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 3, RetryInterval: 100 * time.Millisecond},
+		},
+		Vhost: uri.Vhost,
+	})
+	if err != nil {
+		t.Fatalf("DialConfig failed: %v", err)
+	}
+	defer conn.Close()
+
+	stateChanged := make(chan *StateChanged, 10)
+	conn.NotifyStateChange(stateChanged)
+
+	ctl("change_password", user, "new-secret")
+	if err := conn.UpdateSecret("new-secret", "rotated"); err != nil {
+		t.Fatalf("UpdateSecret failed: %v", err)
+	}
+	ctl("close_all_user_connections", user, "test")
+
+	waitForConnectionOpen(t, stateChanged)
+}

@@ -216,11 +216,12 @@ type Connection struct {
 	Config Config // The negotiated Config after connection.open
 
 	// originalSASL is a clone of the caller-provided Config.SASL candidates,
-	// captured once at initial Open, before openStart narrows Config.SASL
-	// down to the single chosen (and cloned) mechanism and before
-	// openComplete zeroes its credentials. Reconnect() restores Config.SASL
-	// from this instead of re-deriving credentials from the URL, so it
-	// honors whatever Authentication the caller actually configured.
+	// captured at initial Open, before openStart narrows Config.SASL down to
+	// the single chosen (and cloned) mechanism and before openComplete zeroes
+	// its credentials. UpdateSecret replaces the passwords. Reconnect()
+	// restores Config.SASL from this instead of re-deriving credentials from
+	// the URL, so it honors whatever Authentication the caller actually
+	// configured.
 	originalSASL []Authentication
 
 	url string // Connection URL stored for recovery
@@ -477,15 +478,42 @@ UpdateSecret updates the secret used to authenticate this connection. It is used
 secrets have an expiration date and need to be renewed, like OAuth 2 tokens.
 
 It returns an error if the operation is not successful, or if the connection is closed.
+
+Once the server accepts the new secret, connection recovery uses it as the
+password of any PlainAuth or AMQPlainAuth. A custom Authentication is left
+unchanged and has to supply the new secret itself.
 */
 func (c *Connection) UpdateSecret(newSecret, reason string) error {
 	if c.IsClosed() {
 		return ErrClosed
 	}
-	return c.call(&connectionUpdateSecret{
+	if err := c.call(&connectionUpdateSecret{
 		NewSecret: newSecret,
 		Reason:    reason,
-	}, &connectionUpdateSecretOk{})
+	}, &connectionUpdateSecretOk{}); err != nil {
+		return err
+	}
+	c.updateOriginalSASL(newSecret)
+	return nil
+}
+
+// updateOriginalSASL replaces the password in the credentials that Reconnect()
+// restores. It swaps in a new slice so a Reconnect() already holding the old
+// one never sees it change.
+func (c *Connection) updateOriginalSASL(secret string) {
+	c.m.Lock()
+	defer c.m.Unlock()
+
+	auths := cloneAuthentications(c.originalSASL)
+	for _, auth := range auths {
+		switch a := auth.(type) {
+		case *PlainAuth:
+			a.Password = secret
+		case *AMQPlainAuth:
+			a.Password = secret
+		}
+	}
+	c.originalSASL = auths
 }
 
 /*
@@ -1773,14 +1801,18 @@ func (c *Connection) Reconnect() (err error) {
 		// Only fall back to deriving credentials from the URL if none was
 		// ever configured, matching setSASL's own "if not already set"
 		// contract.
-		if len(c.originalSASL) > 0 {
+		c.m.Lock()
+		originalSASL := c.originalSASL
+		c.m.Unlock()
+
+		if len(originalSASL) > 0 {
 			// Clone again rather than aliasing c.originalSASL directly:
 			// Config.SASL is a public field, so external code (or a future
 			// change here) could read/mutate conn.Config.SASL in place. If
 			// that slice were originalSASL itself, such a mutation would
 			// permanently corrupt the retained original and break every
 			// later reconnect, not just this attempt.
-			c.Config.SASL = cloneAuthentications(c.originalSASL)
+			c.Config.SASL = cloneAuthentications(originalSASL)
 		} else {
 			c.Config.SASL = nil
 			if err = c.Config.setSASL(uri); err != nil {
