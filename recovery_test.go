@@ -4141,14 +4141,14 @@ func TestConnectionRecoveryUsesUpdatedSecret(t *testing.T) {
 			t.Fatalf("rabbitmqctl %v: %v", args, err)
 		}
 	}
-	ctl("add_user", user, "old-secret")
-	t.Cleanup(func() { _ = rabbitmqctl(t, "delete_user", user) })
-	ctl("set_permissions", user, ".*", ".*", ".*")
-
 	uri, err := ParseURI(amqpURL)
 	if err != nil {
 		t.Fatalf("ParseURI failed: %v", err)
 	}
+	ctl("add_user", user, "old-secret")
+	t.Cleanup(func() { _ = rabbitmqctl(t, "delete_user", user) })
+	ctl("set_permissions", "-p", uri.Vhost, user, ".*", ".*", ".*")
+
 	conn, err := DialConfig(amqpURL, Config{
 		SASL: []Authentication{&PlainAuth{Username: user, Password: "old-secret"}},
 		Recovery: &Recovery{
