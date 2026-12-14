@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"reflect"
 	"strings"
 	"sync"
@@ -523,6 +524,75 @@ func TestOpenCapturesOriginalSASLClone(t *testing.T) {
 
 	if clonedPa.Username != defaultLogin || clonedPa.Password != defaultPassword {
 		t.Errorf("expected cloned credentials %s:%s, got %s:%s", defaultLogin, defaultPassword, clonedPa.Username, clonedPa.Password)
+	}
+}
+
+// Connection recovery authenticates with the captured SASL credentials, so a
+// secret replaced through UpdateSecret must reach them.
+func TestUpdateSecretIsUsedByRecovery(t *testing.T) {
+	plain := func(password string) Authentication {
+		return &PlainAuth{Username: "user", Password: password}
+	}
+	amqplain := func(password string) Authentication {
+		return &AMQPlainAuth{Username: "user", Password: password}
+	}
+	for _, tc := range []struct {
+		name    string
+		auth    func(password string) Authentication
+		refused bool
+		want    string
+	}{
+		{"PLAIN", plain, false, "new"},
+		{"AMQPLAIN", amqplain, false, "new"},
+		{"refused by the broker", plain, true, "old"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			auth := tc.auth("old")
+			rwc, srv := newSession(t)
+			t.Cleanup(func() { _ = rwc.Close() })
+			go func() {
+				srv.expectAMQP()
+				srv.connectionStartWithMechanisms(auth.Mechanism(), true)
+				srv.connectionTune()
+				srv.recv(0, &connectionOpen{})
+				srv.send(0, &connectionOpenOk{})
+				srv.recv(0, &connectionUpdateSecret{})
+				if tc.refused {
+					srv.send(0, &connectionClose{ReplyCode: AccessRefused, ReplyText: "refused"})
+					srv.recv(0, &connectionCloseOk{})
+				} else {
+					srv.send(0, &connectionUpdateSecretOk{})
+				}
+			}()
+
+			config := defaultConfigWithAuth(auth)
+			config.Recovery = &Recovery{
+				ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 1, RetryInterval: time.Millisecond},
+			}
+			config.Dial = func(string, string) (net.Conn, error) {
+				return nil, errors.New("mock dial error")
+			}
+			c, err := Open(rwc, config)
+			if err != nil {
+				t.Fatalf("could not create connection: %v", err)
+			}
+			c.url = "amqp://user:old@localhost:5672/"
+
+			if err := c.UpdateSecret("new", "rotated"); (err != nil) != tc.refused {
+				t.Fatalf("UpdateSecret: %v", err)
+			}
+
+			// The dial fails, after Reconnect has restored the credentials.
+			c.closed.Store(true)
+			_ = c.Reconnect()
+
+			if want := tc.auth(tc.want); !reflect.DeepEqual(c.Config.SASL, []Authentication{want}) {
+				t.Errorf("recovery would authenticate with %#v, want %#v", c.Config.SASL[0], want)
+			}
+			if !reflect.DeepEqual(auth, tc.auth("old")) {
+				t.Errorf("the caller's Authentication was modified")
+			}
+		})
 	}
 }
 
