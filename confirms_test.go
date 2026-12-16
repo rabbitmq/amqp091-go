@@ -130,34 +130,76 @@ func TestConfirmMultipleResequences(t *testing.T) {
 }
 
 func TestConfirmMultipleKeepsBufferedConfirmation(t *testing.T) {
-	var (
-		fixtures = []Confirmation{
-			{1, true},
-			{2, true},
-			{3, false},
-			{4, true},
-			{5, true},
-		}
-		c = newConfirms()
-		l = make(chan Confirmation, len(fixtures))
-	)
-	c.Listen(l)
-
-	deferred := make([]*DeferredConfirmation, len(fixtures))
-	for i := range fixtures {
-		deferred[i] = c.publish()
+	tests := []struct {
+		name     string
+		buffered []Confirmation
+		multiple Confirmation
+		want     []Confirmation
+	}{
+		{
+			name:     "nack covered by a multiple ack",
+			buffered: []Confirmation{{3, false}},
+			multiple: Confirmation{5, true},
+			want:     []Confirmation{{1, true}, {2, true}, {3, false}, {4, true}, {5, true}},
+		},
+		{
+			name:     "ack covered by a multiple nack",
+			buffered: []Confirmation{{3, true}},
+			multiple: Confirmation{5, false},
+			want:     []Confirmation{{1, false}, {2, false}, {3, true}, {4, false}, {5, false}},
+		},
+		{
+			name:     "several confirmations covered by a multiple",
+			buffered: []Confirmation{{2, true}, {4, true}},
+			multiple: Confirmation{5, false},
+			want:     []Confirmation{{1, false}, {2, true}, {3, false}, {4, true}, {5, false}},
+		},
 	}
 
-	c.One(fixtures[2])
-	c.Multiple(fixtures[4])
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newConfirms()
+			// The extra slot keeps a stray confirmation buffered so that the final
+			// check detects it instead of notifyAll dropping it after notifyTimeout.
+			l := make(chan Confirmation, len(tt.want)+1)
+			c.Listen(l)
 
-	for i, fix := range fixtures {
-		if want, got := fix, <-l; want != got {
-			t.Fatalf("expected the buffered confirmation to survive a multiple for %d, want: %+v, got: %+v", i, want, got)
-		}
-		if want, got := fix.Ack, deferred[i].Acked(); want != got {
-			t.Fatalf("expected the deferred confirmation to agree for %d, want: %v, got: %v", i, want, got)
-		}
+			deferred := make([]*DeferredConfirmation, len(tt.want))
+			for i := range deferred {
+				deferred[i] = c.publish()
+			}
+
+			for _, b := range tt.buffered {
+				c.One(b)
+			}
+			c.Multiple(tt.multiple)
+
+			for i, want := range tt.want {
+				select {
+				case got := <-l:
+					if want != got {
+						t.Fatalf("expected to confirm in sequence for tag %d, want: %+v, got: %+v", want.DeliveryTag, want, got)
+					}
+				case <-time.After(time.Second):
+					t.Fatalf("timeout on reading the confirmation for tag %d", want.DeliveryTag)
+				}
+
+				select {
+				case <-deferred[i].Done():
+				default:
+					t.Fatalf("expected the deferred confirmation for tag %d to be done", want.DeliveryTag)
+				}
+				if got := deferred[i].Acked(); want.Ack != got {
+					t.Fatalf("expected the deferred confirmation to agree for tag %d, want: %v, got: %v", want.DeliveryTag, want.Ack, got)
+				}
+			}
+
+			select {
+			case got := <-l:
+				t.Fatalf("expected no confirmation after tag %d, got: %+v", tt.multiple.DeliveryTag, got)
+			default:
+			}
+		})
 	}
 }
 
