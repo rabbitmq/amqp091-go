@@ -206,6 +206,7 @@ func readTimestamp(r io.Reader) (v time.Time, err error) {
 'd': float64
 'f': float32
 'l': int64
+'L': int64
 'i': uint32
 's': int16
 'u': uint16
@@ -270,7 +271,9 @@ func readFieldDepth(r io.Reader, depth int) (v any, err error) {
 		}
 		return value, nil
 
-	case 'l':
+	case 'l', 'L':
+		// RabbitMQ reads 'L' as a signed 64-bit integer too, and some clients,
+		// such as py-amqp, write it for integers outside the int32 range.
 		var value int64
 		if err = binary.Read(r, binary.BigEndian, &value); err != nil {
 			return
