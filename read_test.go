@@ -502,7 +502,7 @@ func fuzzSeedFields(t testing.TB) [][]byte {
 		seeds = append(seeds, buf.Bytes())
 	}
 
-	for _, tag := range []byte("tBbsIluifdDSATFxV?") {
+	for _, tag := range []byte("tBbsIlLuifdDSATFxV?") {
 		seeds = append(seeds, []byte{tag})
 	}
 
