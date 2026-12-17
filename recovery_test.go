@@ -7,6 +7,7 @@ package amqp091
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/url"
 	"sort"
@@ -452,6 +453,42 @@ func TestConnectionRecoveryCustomSASLPlainAuth(t *testing.T) {
 	}
 }
 
+// waitFor retries condition until it returns nil. Once timeout elapses, even
+// during an attempt, it fails the test with the last attempt's error. condition
+// runs on another goroutine, so it must not use t.
+func waitFor(t *testing.T, timeout time.Duration, what string, condition func() error) {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	lastErr := errors.New("the first attempt did not return")
+	for {
+		attempt := make(chan error, 1)
+		go func() { attempt <- condition() }()
+		select {
+		case lastErr = <-attempt:
+			if lastErr == nil {
+				return
+			}
+		case <-timer.C:
+			// Let a slow attempt finish before the test's deferred cleanup runs.
+			select {
+			case err := <-attempt:
+				if err == nil {
+					return
+				}
+				lastErr = err
+			case <-time.After(5 * time.Second):
+			}
+			t.Fatalf("Timed out after %v waiting for %s: %v", timeout, what, lastErr)
+		}
+		select {
+		case <-time.After(200 * time.Millisecond):
+		case <-timer.C:
+			t.Fatalf("Timed out after %v waiting for %s: %v", timeout, what, lastErr)
+		}
+	}
+}
+
 func dropConnection(t *testing.T, name string) {
 	var targetConnName string
 	loopDeadline := time.Now().Add(10 * time.Second)
@@ -476,6 +513,30 @@ func dropConnection(t *testing.T, name string) {
 	if err != nil {
 		t.Fatalf("DropConnection failed: %v", err)
 	}
+}
+
+// waitForEntityAbsent retries a passive declare, on a new channel each time,
+// until the broker reports the entity as not found. Exclusive and auto-delete
+// queues, and auto-delete exchanges that lose their last binding, can still be
+// found for a short time after the event that deletes them.
+func waitForEntityAbsent(t *testing.T, conn *Connection, name string, passiveDeclare func(*Channel) error) {
+	t.Helper()
+	waitFor(t, 10*time.Second, name+" to be absent", func() error {
+		ch, err := conn.Channel()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = ch.Close() }()
+		err = passiveDeclare(ch)
+		if err == nil {
+			return errors.New("it still exists")
+		}
+		if amqpErr, ok := err.(*Error); ok && amqpErr.Code == NotFound {
+			return nil
+		}
+		return err
+	})
+	t.Logf("Confirmed %s is absent", name)
 }
 
 func waitForConnectionOpen(t *testing.T, stateChanged chan *StateChanged) {
@@ -1955,35 +2016,13 @@ func TestConnectionRecoveryTopologyDisabled(t *testing.T) {
 	}
 	defer freshConn.Close()
 
-	checkTransientExCh, err := freshConn.Channel()
-	if err != nil {
-		t.Fatalf("verification Channel for transient exchange check failed: %v", err)
-	}
-	defer checkTransientExCh.Close()
-	err = checkTransientExCh.ExchangeDeclarePassive(transientExchange, "direct", false, true, false, false, nil)
-	if err == nil {
-		t.Fatalf("Expected transient exchange %q to be absent after TopologyRecoveryDisabled, but it exists", transientExchange)
-	}
-	amqpErr, ok := err.(*Error)
-	if !ok || amqpErr.Code != NotFound {
-		t.Fatalf("Expected NotFound (404) for absent transient exchange, got: %v", err)
-	}
-	t.Logf("Confirmed transient exchange %q is absent after TopologyRecoveryDisabled", transientExchange)
-
-	checkTransientQCh, err := freshConn.Channel()
-	if err != nil {
-		t.Fatalf("verification Channel for transient queue check failed: %v", err)
-	}
-	defer checkTransientQCh.Close()
-	_, err = checkTransientQCh.QueueDeclarePassive(transientQueue, false, false, true, false, nil)
-	if err == nil {
-		t.Fatalf("Expected transient queue %q to be absent after TopologyRecoveryDisabled, but it exists", transientQueue)
-	}
-	amqpErr, ok = err.(*Error)
-	if !ok || amqpErr.Code != NotFound {
-		t.Fatalf("Expected NotFound (404) for absent transient queue, got: %v", err)
-	}
-	t.Logf("Confirmed transient queue %q is absent after TopologyRecoveryDisabled", transientQueue)
+	waitForEntityAbsent(t, freshConn, "transient exchange "+transientExchange, func(c *Channel) error {
+		return c.ExchangeDeclarePassive(transientExchange, "direct", false, true, false, false, nil)
+	})
+	waitForEntityAbsent(t, freshConn, "transient queue "+transientQueue, func(c *Channel) error {
+		_, err := c.QueueDeclarePassive(transientQueue, false, false, true, false, nil)
+		return err
+	})
 
 	// Verify durable entities are still present (broker retained them).
 	checkDurableCh, err := conn.Channel()
@@ -2463,35 +2502,13 @@ func TestConnectionRecoveryAutoDeleteTopologyForgotten(t *testing.T) {
 	}
 	defer checkConn.Close()
 
-	checkQCh, err := checkConn.Channel()
-	if err != nil {
-		t.Fatalf("verification channel for queue check failed: %v", err)
-	}
-	defer checkQCh.Close()
-	_, err = checkQCh.QueueDeclarePassive(adQueue, false, true, true, false, nil)
-	if err == nil {
-		t.Fatalf("Expected auto-delete queue %q to be absent after recovery (was forgotten), but it exists", adQueue)
-	}
-	amqpErr, ok := err.(*Error)
-	if !ok || amqpErr.Code != NotFound {
-		t.Fatalf("Expected NotFound (404) for absent auto-delete queue, got: %v", err)
-	}
-	t.Logf("Confirmed auto-delete queue %q was NOT re-declared during recovery", adQueue)
-
-	checkExCh, err := checkConn.Channel()
-	if err != nil {
-		t.Fatalf("verification channel for exchange check failed: %v", err)
-	}
-	defer checkExCh.Close()
-	err = checkExCh.ExchangeDeclarePassive(adQueueExchange, "direct", false, true, false, false, nil)
-	if err == nil {
-		t.Fatalf("Expected auto-delete exchange %q to be absent after recovery (was forgotten), but it exists", adQueueExchange)
-	}
-	amqpErr, ok = err.(*Error)
-	if !ok || amqpErr.Code != NotFound {
-		t.Fatalf("Expected NotFound (404) for absent auto-delete exchange, got: %v", err)
-	}
-	t.Logf("Confirmed auto-delete exchange %q was NOT re-declared during recovery", adQueueExchange)
+	waitForEntityAbsent(t, checkConn, "auto-delete queue "+adQueue, func(c *Channel) error {
+		_, err := c.QueueDeclarePassive(adQueue, false, true, true, false, nil)
+		return err
+	})
+	waitForEntityAbsent(t, checkConn, "auto-delete exchange "+adQueueExchange, func(c *Channel) error {
+		return c.ExchangeDeclarePassive(adQueueExchange, "direct", false, true, false, false, nil)
+	})
 }
 
 // TestConnectionRecoveryAutoDeleteExchangeCascade verifies four cascade scenarios
@@ -2744,20 +2761,7 @@ func TestConnectionRecoveryAutoDeleteExchangeCascade(t *testing.T) {
 	defer verifyConn.Close()
 
 	for _, ck := range checks {
-		verifyCh, err := verifyConn.Channel()
-		if err != nil {
-			t.Fatalf("s3 verification channel failed: %v", err)
-		}
-		err = ck.fn(verifyCh)
-		verifyCh.Close()
-		if err == nil {
-			t.Fatalf("s3: expected %s to be absent after recovery (cascade-forgotten), but it exists", ck.name)
-		}
-		amqpErr, ok := err.(*Error)
-		if !ok || amqpErr.Code != NotFound {
-			t.Fatalf("s3: expected NotFound (404) for absent %s, got: %v", ck.name, err)
-		}
-		t.Logf("s3: confirmed %s was NOT re-declared during recovery", ck.name)
+		waitForEntityAbsent(t, verifyConn, "s3 "+ck.name, ck.fn)
 	}
 
 	// -----------------------------------------------------------------------
