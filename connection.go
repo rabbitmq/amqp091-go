@@ -16,6 +16,7 @@ import (
 	"net"
 	"os"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -2583,6 +2584,12 @@ func (c *Connection) topologySnapshot(transientOnly bool) map[uint16]*TopologyCo
 // connection dropped. This means the application's delivery channel remains valid
 // across reconnects without any intervention from the caller.
 //
+// A failed basic.consume closes the channel, which cancels the consumers already
+// re-subscribed on it and lets the broker delete their auto-delete queues along
+// with the bindings and auto-delete exchanges that depend on them. After
+// reopening the channel, recovery therefore redeclares the transient topology
+// and re-subscribes the channel's consumers, except those that failed.
+//
 // Every entity is replayed with noWait=false: without a reply, a rejected
 // redeclare is never reported to OnTopologyEntityError and the broker's
 // asynchronous channel close restarts recovery in a loop.
@@ -2649,11 +2656,21 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 		return false, fmt.Errorf("%w", e)
 	}
 
-	// declare runs steps 1 to 4 for topologyMap.
-	declare := func(topologyMap map[uint16]*TopologyConfiguration) error {
+	// declare runs steps 1 to 4 for topologyMap. A non-nil reopened is a channel
+	// that a failed consumer closed. It has no consumers yet, so every entity is
+	// declared on it, where a failure cannot cancel any.
+	declare := func(topologyMap map[uint16]*TopologyConfiguration, reopened *Channel) error {
+		channelFor := func(chID uint16) (*Channel, bool) {
+			if reopened != nil {
+				return reopened, true
+			}
+			ch, ok := channelMap[chID]
+			return ch, ok
+		}
+
 		// 1. Recover exchanges across all channels.
 		for chID, config := range topologyMap {
-			ch, ok := channelMap[chID]
+			ch, ok := channelFor(chID)
 			if !ok {
 				continue
 			}
@@ -2689,7 +2706,7 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 		declaredQueues := make(map[string]bool)
 
 		for chID, config := range topologyMap {
-			ch, ok := channelMap[chID]
+			ch, ok := channelFor(chID)
 			if !ok {
 				continue
 			}
@@ -2703,6 +2720,18 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 				if !c.queueRecordMatches(chID, qc) {
 					Logger.Printf("skipping recovery of queue %s on channel %d: changed by the application during recovery", qc.ActualName, chID)
 					continue
+				}
+
+				// Declaring a server-named queue creates a new one, so redeclare
+				// it only if it is gone.
+				if reopened != nil && qc.DeclaredName == "" {
+					if qc.ActualName == "" {
+						continue
+					}
+					if _, err := ch.QueueDeclarePassive(qc.ActualName, qc.Durable, qc.AutoDelete, qc.Exclusive, false, qc.Args); err == nil {
+						continue
+					}
+					ch.reopenIfClosed()
 				}
 
 				replay := qc
@@ -2785,7 +2814,7 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 
 		// 3. Recover queue-to-exchange bindings across all channels.
 		for chID, config := range topologyMap {
-			ch, ok := channelMap[chID]
+			ch, ok := channelFor(chID)
 			if !ok {
 				continue
 			}
@@ -2809,7 +2838,7 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 
 		// 4. Recover exchange-to-exchange bindings across all channels.
 		for chID, config := range topologyMap {
-			ch, ok := channelMap[chID]
+			ch, ok := channelFor(chID)
 			if !ok {
 				continue
 			}
@@ -2834,7 +2863,7 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 		return nil
 	}
 
-	if fatal := declare(c.topologySnapshot(c.topologyRecoveryMode() == TopologyRecoveryOnlyTransient)); fatal != nil {
+	if fatal := declare(c.topologySnapshot(c.topologyRecoveryMode() == TopologyRecoveryOnlyTransient), nil); fatal != nil {
 		return skipped, fatal
 	}
 
@@ -2845,66 +2874,90 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 	// that the caller holds are reused. No new goroutines are spawned and the
 	// application's delivery channel stays valid without any caller intervention.
 	for _, ch := range channels {
-		// Snapshot consumer configs under lock to avoid holding the lock
-		// during the broker round-trips below.
-		ch.consumers.Lock()
-		configs := make(map[string]consumerConfig, len(ch.consumers.configs))
-		for tag, config := range ch.consumers.configs {
-			configs[tag] = config
-		}
-		ch.consumers.Unlock()
+		// Consumers that failed to re-subscribe in this pass.
+		failed := make(map[string]bool)
 
-		for tag, config := range configs {
-			req := &basicConsume{
-				Queue:       config.Queue,
-				ConsumerTag: tag,
-				NoLocal:     config.NoLocal,
-				NoAck:       config.AutoAck,
-				Exclusive:   config.Exclusive,
-				NoWait:      false,
-				Arguments:   config.Args,
-			}
-			res := &basicConsumeOk{}
-			if err := ch.call(req, res); err != nil {
-				Logger.Printf("failed to recover consumer for tag %s on queue %s on channel %d: %v", tag, config.Queue, ch.id, err)
-				e := TopologyRecoveryEntity{EntityType: TopologyEntityConsumer, EntityName: tag, ChannelID: ch.id, Err: err}
-				if cont, fatal := skipOrAbort(ch, e); !cont {
-					return skipped, fatal
+	resubscribe:
+		for {
+			// Snapshot consumer configs under lock to avoid holding the lock
+			// during the broker round-trips below.
+			ch.consumers.Lock()
+			configs := make(map[string]consumerConfig, len(ch.consumers.configs))
+			tags := make([]string, 0, len(ch.consumers.configs))
+			for tag, config := range ch.consumers.configs {
+				if !failed[tag] {
+					configs[tag] = config
+					tags = append(tags, tag)
 				}
-				ch.reopenIfClosed()
-
-				// Deliberately keep ch.consumers.configs[tag] and the caller's
-				// delivery channel intact, so a later recovery attempt can
-				// re-subscribe this consumer.
-				//
-				// configs is the only record this client has of a consumer (there
-				// is no recordConsumer counterpart to recordExchange/recordQueue/
-				// recordBinding) and it is the map this loop iterates, so cancelling
-				// here would erase the consumer from the client's own topology and no
-				// later attempt could retry it. One transient failure on one
-				// basic.consume would lose the consumer for the life of the
-				// connection while recovery reports success and the channel stays
-				// open. Keeping the record matches how steps 1-4 treat a failed
-				// entity: log, skip, keep the record, retry on the next attempt.
-				//
-				// It also matches the reference clients. Neither the Java nor the
-				// .NET client removes a recorded consumer when the recovery-time
-				// basic.consume fails: both report the failure through their topology
-				// recovery exception handler and leave the record in place, and the
-				// Java client has explicit retry machinery for exactly this case
-				// (TopologyRecoveryRetryLogic.RECOVER_CONSUMER). In both, the record
-				// is removed only on a client-initiated basic.cancel or on channel
-				// teardown. A broker-sent basic.cancel is a different event and is
-				// still handled as a cancellation, in dispatch().
-				//
-				// The leak that motivated the earlier cleanup here stays bounded:
-				// closeResources -> consumers.close() closes every remaining buffer
-				// channel and waits on the WaitGroup at channel teardown, and a
-				// successful re-subscribe on a later attempt reuses this same entry
-				// rather than creating a second one. The failure is reported to
-				// applications through SkippedTopologyEntities on the
-				// StateReconnecting -> StateOpen transition.
 			}
+			ch.consumers.Unlock()
+			sort.Strings(tags)
+
+			for i, tag := range tags {
+				config := configs[tag]
+				req := &basicConsume{
+					Queue:       config.Queue,
+					ConsumerTag: tag,
+					NoLocal:     config.NoLocal,
+					NoAck:       config.AutoAck,
+					Exclusive:   config.Exclusive,
+					NoWait:      false,
+					Arguments:   config.Args,
+				}
+				res := &basicConsumeOk{}
+				if err := ch.call(req, res); err != nil {
+					Logger.Printf("failed to recover consumer for tag %s on queue %s on channel %d: %v", tag, config.Queue, ch.id, err)
+					failed[tag] = true
+					e := TopologyRecoveryEntity{EntityType: TopologyEntityConsumer, EntityName: tag, ChannelID: ch.id, Err: err}
+					if cont, fatal := skipOrAbort(ch, e); !cont {
+						return skipped, fatal
+					}
+
+					// The close cancelled the consumers re-subscribed before this
+					// one, and the broker may have deleted their auto-delete queues,
+					// those queues' bindings, and auto-delete exchanges left without
+					// bindings. Redeclare transient topology and re-subscribe them.
+					if ch.reopenIfClosed() && i > 0 {
+						if fatal := declare(c.topologySnapshot(true), ch); fatal != nil {
+							return skipped, fatal
+						}
+						continue resubscribe
+					}
+
+					// Deliberately keep ch.consumers.configs[tag] and the caller's
+					// delivery channel intact, so a later recovery attempt can
+					// re-subscribe this consumer.
+					//
+					// configs is the only record this client has of a consumer (there
+					// is no recordConsumer counterpart to recordExchange/recordQueue/
+					// recordBinding) and it is the map this loop iterates, so cancelling
+					// here would erase the consumer from the client's own topology and no
+					// later attempt could retry it. One transient failure on one
+					// basic.consume would lose the consumer for the life of the
+					// connection while recovery reports success and the channel stays
+					// open. Keeping the record matches how steps 1-4 treat a failed
+					// entity: log, skip, keep the record, retry on the next attempt.
+					//
+					// It also matches the reference clients. Neither the Java nor the
+					// .NET client removes a recorded consumer when the recovery-time
+					// basic.consume fails: both report the failure through their topology
+					// recovery exception handler and leave the record in place, and the
+					// Java client has explicit retry machinery for exactly this case
+					// (TopologyRecoveryRetryLogic.RECOVER_CONSUMER). In both, the record
+					// is removed only on a client-initiated basic.cancel or on channel
+					// teardown. A broker-sent basic.cancel is a different event and is
+					// still handled as a cancellation, in dispatch().
+					//
+					// The leak that motivated the earlier cleanup here stays bounded:
+					// closeResources -> consumers.close() closes every remaining buffer
+					// channel and waits on the WaitGroup at channel teardown, and a
+					// successful re-subscribe on a later attempt reuses this same entry
+					// rather than creating a second one. The failure is reported to
+					// applications through SkippedTopologyEntities on the
+					// StateReconnecting -> StateOpen transition.
+				}
+			}
+			break
 		}
 	}
 

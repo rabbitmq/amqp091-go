@@ -2559,12 +2559,13 @@ func (ch *Channel) openChannelSession() (openSucceeded bool, err error) {
 
 // reopenIfClosed reopens a channel that was closed as a side-effect of a
 // broker soft error (e.g. PRECONDITION_FAILED / 406) during topology recovery.
-func (ch *Channel) reopenIfClosed() {
+// It reports whether it reopened the channel.
+func (ch *Channel) reopenIfClosed() bool {
 	// Fast path: skip the mutex entirely for the common case where the channel
 	// is already open. Avoids blocking on ch.reconnecting for every entity in
 	// a healthy recovery where no reopen is needed.
 	if !ch.IsClosed() {
-		return
+		return false
 	}
 
 	ch.reconnecting.Lock()
@@ -2574,18 +2575,18 @@ func (ch *Channel) reopenIfClosed() {
 	// reopened the channel via reconnectChannel between the fast-path check above
 	// and acquiring the lock.
 	if !ch.IsClosed() {
-		return
+		return false
 	}
 
 	// Close() was called on this channel, so tear it down instead of
 	// re-registering it, which would make the next connection recovery
 	// try to reopen it.
 	if ch.connection.teardownChannelIfCloseInit(ch) {
-		return
+		return false
 	}
 
 	if !ch.lifeCycle.setStateReconnecting() {
-		return
+		return false
 	}
 	Logger.Printf("topology recovery: channel %d closed by broker soft error; reopening for remaining entities", ch.id)
 
@@ -2598,7 +2599,9 @@ func (ch *Channel) reopenIfClosed() {
 			_ = ch.call(&channelClose{ReplyCode: replySuccess, ReplyText: "Topology recovery"}, &channelCloseOk{})
 		}
 		ch.setClosed()
+		return false
 	}
+	return true
 }
 
 // reconnectChannel opens a fresh channel on the broker and performs basic setup (QoS, Confirms).
