@@ -2519,6 +2519,47 @@ func filterTransientTopology(
 	config.ExchangeBindings = filteredExchangeBindings
 }
 
+// topologySnapshot returns a copy of the recorded topology, limited to
+// transient entities when transientOnly is set.
+func (c *Connection) topologySnapshot(transientOnly bool) map[uint16]*TopologyConfiguration {
+	// Clone the topology snapshot under lock so network I/O in recovery does
+	// not hold topologyM and deadlock with concurrent record* / remove* calls.
+	c.topologyM.Lock()
+	topologyMap := make(map[uint16]*TopologyConfiguration, len(c.topologyConfiguration))
+	for chID, config := range c.topologyConfiguration {
+		topologyMap[chID] = config.Clone()
+	}
+	c.topologyM.Unlock()
+
+	if !transientOnly {
+		return topologyMap
+	}
+
+	// Filter the snapshot down to auto-delete exchanges and exclusive/auto-delete
+	// queues (and their bindings). The global transient sets are built by
+	// scanning every channel first so that a binding on ch2 referencing a
+	// transient queue declared on ch1 is correctly retained even though that
+	// queue does not appear in ch2's own topology entry.
+	globalTransientQueues := make(map[string]bool)
+	globalTransientExchanges := make(map[string]bool)
+	for _, config := range topologyMap {
+		for name, qc := range config.Queues {
+			if qc.Exclusive || qc.AutoDelete {
+				globalTransientQueues[name] = true
+			}
+		}
+		for name, ec := range config.Exchanges {
+			if ec.AutoDelete {
+				globalTransientExchanges[name] = true
+			}
+		}
+	}
+	for _, config := range topologyMap {
+		filterTransientTopology(config, globalTransientQueues, globalTransientExchanges)
+	}
+	return topologyMap
+}
+
 // recoverConnectionTopology re-establishes all tracked AMQP entities on the
 // reconnected channels in dependency order: exchanges → queues → bindings →
 // exchange-to-exchange bindings → consumers.
@@ -2550,15 +2591,6 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 		return nil, nil
 	}
 
-	// Clone the topology snapshot under lock so network I/O below does not
-	// hold topologyM and deadlock with concurrent record* / remove* calls.
-	c.topologyM.Lock()
-	topologyMap := make(map[uint16]*TopologyConfiguration, len(c.topologyConfiguration))
-	for chID, config := range c.topologyConfiguration {
-		topologyMap[chID] = config.Clone()
-	}
-	c.topologyM.Unlock()
-
 	// Build a channel-ID → Channel map for O(1) lookup during the recovery loops.
 	// Mark each channel as owned by this pass so watchChannel's
 	// NotifyClose listener (registered once, for the channel's lifetime) won't
@@ -2570,33 +2602,6 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 		channelMap[ch.id] = ch
 		ch.recoveringTopology.Store(true)
 		defer ch.recoveringTopology.Store(false)
-	}
-
-	// When only transient topology should be recovered, filter the snapshot down
-	// to auto-delete exchanges and exclusive/auto-delete queues (and their
-	// bindings). The global transient sets are built by scanning every channel
-	// first so that a binding on ch2 referencing a transient queue declared on
-	// ch1 is correctly retained even though that queue does not appear in ch2's
-	// own topology entry.
-	if c.topologyRecoveryMode() == TopologyRecoveryOnlyTransient {
-		globalTransientQueues := make(map[string]bool)
-		globalTransientExchanges := make(map[string]bool)
-		for _, config := range topologyMap {
-			for name, qc := range config.Queues {
-				if qc.Exclusive || qc.AutoDelete {
-					globalTransientQueues[name] = true
-				}
-			}
-			for name, ec := range config.Exchanges {
-				if ec.AutoDelete {
-					globalTransientExchanges[name] = true
-				}
-			}
-		}
-		// Filter transient topology for all channels.
-		for _, config := range topologyMap {
-			filterTransientTopology(config, globalTransientQueues, globalTransientExchanges)
-		}
 	}
 
 	var skipped []TopologyRecoveryEntity
@@ -2613,10 +2618,10 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 	// blocks, cancels the wait via cancelCh instead of deadlocking, and recovery
 	// aborts. cancelCh is nil for a channel-level recovery, which Close() does
 	// not wait for.
-	skipOrAbort := func(e TopologyRecoveryEntity) (skip bool, fatal error) {
+	skipOrAbort := func(ch *Channel, e TopologyRecoveryEntity) (skip bool, fatal error) {
 		// The application closed the channel, for example from cb for an earlier
 		// entity, so the error is not a recovery failure.
-		if ch, ok := channelMap[e.ChannelID]; ok && ch.closeInit.Load() {
+		if ch.closeInit.Load() {
 			return true, nil
 		}
 		if cb == nil {
@@ -2644,184 +2649,193 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 		return false, fmt.Errorf("%w", e)
 	}
 
-	// 1. Recover exchanges across all channels.
-	for chID, config := range topologyMap {
-		ch, ok := channelMap[chID]
-		if !ok {
-			continue
-		}
-		for _, ec := range config.Exchanges {
-			if !c.exchangeRecordMatches(chID, ec) {
-				Logger.Printf("skipping recovery of exchange %s on channel %d: changed by the application during recovery", ec.Name, chID)
+	// declare runs steps 1 to 4 for topologyMap.
+	declare := func(topologyMap map[uint16]*TopologyConfiguration) error {
+		// 1. Recover exchanges across all channels.
+		for chID, config := range topologyMap {
+			ch, ok := channelMap[chID]
+			if !ok {
 				continue
 			}
-			replay := ec
-			replay.NoWait = false
-			if err := ch.exchangeDeclare(replay); err != nil {
-				Logger.Printf("failed to recover exchange %s on channel %d: %v", ec.Name, chID, err)
-				e := TopologyRecoveryEntity{EntityType: TopologyEntityExchange, EntityName: ec.Name, ChannelID: chID, Err: err}
-				if cont, fatal := skipOrAbort(e); !cont {
-					return skipped, fatal
-				}
-				ch.reopenIfClosed()
-			}
-		}
-	}
-
-	// 2. Recover queues across all channels.
-	//
-	// nameReplacements collects old→new name mappings for server-generated queues
-	// whose broker-assigned name changed on this reconnect; these are applied to
-	// bindings and consumer configs after all queues have been declared.
-	//
-	// declaredQueues deduplicates named queues: the same queue may appear in
-	// multiple channels' topology when a binding or consumer on ch2 references a
-	// queue that was declared on ch1 — declaring it twice would be a no-op on
-	// the broker but wastes a round-trip.
-	nameReplacements := make(map[string]string)
-	declaredQueues := make(map[string]bool)
-
-	for chID, config := range topologyMap {
-		ch, ok := channelMap[chID]
-		if !ok {
-			continue
-		}
-		for _, qc := range config.Queues {
-			if qc.DeclaredName != "" {
-				if declaredQueues[qc.ActualName] {
+			for _, ec := range config.Exchanges {
+				if !c.exchangeRecordMatches(chID, ec) {
+					Logger.Printf("skipping recovery of exchange %s on channel %d: changed by the application during recovery", ec.Name, chID)
 					continue
 				}
-				declaredQueues[qc.ActualName] = true
-			}
-			if !c.queueRecordMatches(chID, qc) {
-				Logger.Printf("skipping recovery of queue %s on channel %d: changed by the application during recovery", qc.ActualName, chID)
-				continue
-			}
-
-			replay := qc
-			replay.NoWait = false
-			q, err := ch.queueDeclare(replay)
-			if err != nil {
-				Logger.Printf("failed to recover queue %s on channel %d: %v", qc.ActualName, chID, err)
-				e := TopologyRecoveryEntity{EntityType: TopologyEntityQueue, EntityName: qc.ActualName, ChannelID: chID, Err: err}
-				if cont, fatal := skipOrAbort(e); !cont {
-					return skipped, fatal
+				replay := ec
+				replay.NoWait = false
+				if err := ch.exchangeDeclare(replay); err != nil {
+					Logger.Printf("failed to recover exchange %s on channel %d: %v", ec.Name, chID, err)
+					e := TopologyRecoveryEntity{EntityType: TopologyEntityExchange, EntityName: ec.Name, ChannelID: chID, Err: err}
+					if cont, fatal := skipOrAbort(ch, e); !cont {
+						return fatal
+					}
+					ch.reopenIfClosed()
 				}
-				ch.reopenIfClosed()
+			}
+		}
+
+		// 2. Recover queues across all channels.
+		//
+		// nameReplacements collects old→new name mappings for server-generated queues
+		// whose broker-assigned name changed on this reconnect; these are applied to
+		// bindings and consumer configs after all queues have been declared.
+		//
+		// declaredQueues deduplicates named queues: the same queue may appear in
+		// multiple channels' topology when a binding or consumer on ch2 references a
+		// queue that was declared on ch1 — declaring it twice would be a no-op on
+		// the broker but wastes a round-trip.
+		nameReplacements := make(map[string]string)
+		declaredQueues := make(map[string]bool)
+
+		for chID, config := range topologyMap {
+			ch, ok := channelMap[chID]
+			if !ok {
 				continue
 			}
+			for _, qc := range config.Queues {
+				if qc.DeclaredName != "" {
+					if declaredQueues[qc.ActualName] {
+						continue
+					}
+					declaredQueues[qc.ActualName] = true
+				}
+				if !c.queueRecordMatches(chID, qc) {
+					Logger.Printf("skipping recovery of queue %s on channel %d: changed by the application during recovery", qc.ActualName, chID)
+					continue
+				}
 
-			// A server-named queue first declared with noWait is recorded as "",
-			// the name bindings and consumers use for it, so keep that record.
-			if qc.DeclaredName == "" && qc.ActualName == "" {
-				continue
+				replay := qc
+				replay.NoWait = false
+				q, err := ch.queueDeclare(replay)
+				if err != nil {
+					Logger.Printf("failed to recover queue %s on channel %d: %v", qc.ActualName, chID, err)
+					e := TopologyRecoveryEntity{EntityType: TopologyEntityQueue, EntityName: qc.ActualName, ChannelID: chID, Err: err}
+					if cont, fatal := skipOrAbort(ch, e); !cont {
+						return fatal
+					}
+					ch.reopenIfClosed()
+					continue
+				}
+
+				// A server-named queue first declared with noWait is recorded as "",
+				// the name bindings and consumers use for it, so keep that record.
+				if qc.DeclaredName == "" && qc.ActualName == "" {
+					continue
+				}
+
+				// Server-generated queues (DeclaredName == "") receive a fresh broker-assigned
+				// name on every reconnect. Record the rename so bindings and consumers can be
+				// updated before they are re-created/re-subscribed below.
+				if qc.DeclaredName == "" && q.Name != qc.ActualName {
+					nameReplacements[qc.ActualName] = q.Name
+
+					// Patch the persistent topology store so future recoveries use the new name.
+					c.topologyM.Lock()
+					if c.topologyConfiguration != nil {
+						if connConfig, found := c.topologyConfiguration[chID]; found && connConfig.Queues != nil {
+							delete(connConfig.Queues, qc.ActualName)
+							newQc := qc
+							newQc.ActualName = q.Name
+							connConfig.Queues[q.Name] = newQc
+						}
+					}
+					c.topologyM.Unlock()
+				}
 			}
+		}
 
-			// Server-generated queues (DeclaredName == "") receive a fresh broker-assigned
-			// name on every reconnect. Record the rename so bindings and consumers can be
-			// updated before they are re-created/re-subscribed below.
-			if qc.DeclaredName == "" && q.Name != qc.ActualName {
-				nameReplacements[qc.ActualName] = q.Name
-
-				// Patch the persistent topology store so future recoveries use the new name.
-				c.topologyM.Lock()
-				if c.topologyConfiguration != nil {
-					if connConfig, found := c.topologyConfiguration[chID]; found && connConfig.Queues != nil {
-						delete(connConfig.Queues, qc.ActualName)
-						newQc := qc
-						newQc.ActualName = q.Name
-						connConfig.Queues[q.Name] = newQc
+		// Propagate server-generated name changes to bindings and consumer configs
+		// before re-creating bindings (step 3) so they reference the live queue name.
+		if len(nameReplacements) > 0 {
+			// Patch the persistent binding records so subsequent recoveries are consistent.
+			c.topologyM.Lock()
+			if c.topologyConfiguration != nil {
+				for _, connConfig := range c.topologyConfiguration {
+					for i := range connConfig.Bindings {
+						if newName, found := nameReplacements[connConfig.Bindings[i].Queue]; found {
+							connConfig.Bindings[i].Queue = newName
+						}
 					}
 				}
-				c.topologyM.Unlock()
 			}
-		}
-	}
+			c.topologyM.Unlock()
 
-	// Propagate server-generated name changes to bindings and consumer configs
-	// before re-creating bindings (step 3) so they reference the live queue name.
-	if len(nameReplacements) > 0 {
-		// Patch the persistent binding records so subsequent recoveries are consistent.
-		c.topologyM.Lock()
-		if c.topologyConfiguration != nil {
-			for _, connConfig := range c.topologyConfiguration {
-				for i := range connConfig.Bindings {
-					if newName, found := nameReplacements[connConfig.Bindings[i].Queue]; found {
-						connConfig.Bindings[i].Queue = newName
+			// Patch the local snapshot used for the binding recovery loop below.
+			for _, config := range topologyMap {
+				for i := range config.Bindings {
+					if newName, found := nameReplacements[config.Bindings[i].Queue]; found {
+						config.Bindings[i].Queue = newName
 					}
 				}
 			}
-		}
-		c.topologyM.Unlock()
 
-		// Patch the local snapshot used for the binding recovery loop below.
-		for _, config := range topologyMap {
-			for i := range config.Bindings {
-				if newName, found := nameReplacements[config.Bindings[i].Queue]; found {
-					config.Bindings[i].Queue = newName
+			// Patch consumer configs so re-subscription (step 5) targets the new queue name.
+			for _, ch := range channels {
+				ch.consumers.Lock()
+				for tag, config := range ch.consumers.configs {
+					if newName, found := nameReplacements[config.Queue]; found {
+						config.Queue = newName
+						ch.consumers.configs[tag] = config
+					}
 				}
+				ch.consumers.Unlock()
 			}
 		}
 
-		// Patch consumer configs so re-subscription (step 5) targets the new queue name.
-		for _, ch := range channels {
-			ch.consumers.Lock()
-			for tag, config := range ch.consumers.configs {
-				if newName, found := nameReplacements[config.Queue]; found {
-					config.Queue = newName
-					ch.consumers.configs[tag] = config
-				}
-			}
-			ch.consumers.Unlock()
-		}
-	}
-
-	// 3. Recover queue-to-exchange bindings across all channels.
-	for chID, config := range topologyMap {
-		ch, ok := channelMap[chID]
-		if !ok {
-			continue
-		}
-		for _, b := range config.Bindings {
-			if !c.bindingRecordMatches(chID, b) {
-				Logger.Printf("skipping recovery of binding of queue %s to exchange %s on channel %d: changed by the application during recovery", b.Queue, b.Exchange, chID)
+		// 3. Recover queue-to-exchange bindings across all channels.
+		for chID, config := range topologyMap {
+			ch, ok := channelMap[chID]
+			if !ok {
 				continue
 			}
-			replay := b
-			replay.NoWait = false
-			if err := ch.queueBind(replay); err != nil {
-				Logger.Printf("failed to recover binding of queue %s to exchange %s on channel %d: %v", b.Queue, b.Exchange, chID, err)
-				e := TopologyRecoveryEntity{EntityType: TopologyEntityQueueBinding, EntityName: b.Queue, SecondaryName: b.Exchange, RoutingKey: b.Key, ChannelID: chID, Err: err}
-				if cont, fatal := skipOrAbort(e); !cont {
-					return skipped, fatal
+			for _, b := range config.Bindings {
+				if !c.bindingRecordMatches(chID, b) {
+					Logger.Printf("skipping recovery of binding of queue %s to exchange %s on channel %d: changed by the application during recovery", b.Queue, b.Exchange, chID)
+					continue
 				}
-				ch.reopenIfClosed()
+				replay := b
+				replay.NoWait = false
+				if err := ch.queueBind(replay); err != nil {
+					Logger.Printf("failed to recover binding of queue %s to exchange %s on channel %d: %v", b.Queue, b.Exchange, chID, err)
+					e := TopologyRecoveryEntity{EntityType: TopologyEntityQueueBinding, EntityName: b.Queue, SecondaryName: b.Exchange, RoutingKey: b.Key, ChannelID: chID, Err: err}
+					if cont, fatal := skipOrAbort(ch, e); !cont {
+						return fatal
+					}
+					ch.reopenIfClosed()
+				}
 			}
 		}
-	}
 
-	// 4. Recover exchange-to-exchange bindings across all channels.
-	for chID, config := range topologyMap {
-		ch, ok := channelMap[chID]
-		if !ok {
-			continue
-		}
-		for _, eb := range config.ExchangeBindings {
-			if !c.exchangeBindingRecordMatches(chID, eb) {
-				Logger.Printf("skipping recovery of exchange binding from %s to %s on channel %d: changed by the application during recovery", eb.Source, eb.Destination, chID)
+		// 4. Recover exchange-to-exchange bindings across all channels.
+		for chID, config := range topologyMap {
+			ch, ok := channelMap[chID]
+			if !ok {
 				continue
 			}
-			replay := eb
-			replay.NoWait = false
-			if err := ch.exchangeBind(replay); err != nil {
-				Logger.Printf("failed to recover exchange binding from %s to %s on channel %d: %v", eb.Source, eb.Destination, chID, err)
-				e := TopologyRecoveryEntity{EntityType: TopologyEntityExchangeBinding, EntityName: eb.Source, SecondaryName: eb.Destination, RoutingKey: eb.Key, ChannelID: chID, Err: err}
-				if cont, fatal := skipOrAbort(e); !cont {
-					return skipped, fatal
+			for _, eb := range config.ExchangeBindings {
+				if !c.exchangeBindingRecordMatches(chID, eb) {
+					Logger.Printf("skipping recovery of exchange binding from %s to %s on channel %d: changed by the application during recovery", eb.Source, eb.Destination, chID)
+					continue
 				}
-				ch.reopenIfClosed()
+				replay := eb
+				replay.NoWait = false
+				if err := ch.exchangeBind(replay); err != nil {
+					Logger.Printf("failed to recover exchange binding from %s to %s on channel %d: %v", eb.Source, eb.Destination, chID, err)
+					e := TopologyRecoveryEntity{EntityType: TopologyEntityExchangeBinding, EntityName: eb.Source, SecondaryName: eb.Destination, RoutingKey: eb.Key, ChannelID: chID, Err: err}
+					if cont, fatal := skipOrAbort(ch, e); !cont {
+						return fatal
+					}
+					ch.reopenIfClosed()
+				}
 			}
 		}
+
+		return nil
+	}
+
+	if fatal := declare(c.topologySnapshot(c.topologyRecoveryMode() == TopologyRecoveryOnlyTransient)); fatal != nil {
+		return skipped, fatal
 	}
 
 	// 5. Re-subscribe consumers across all channels.
@@ -2854,7 +2868,7 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 			if err := ch.call(req, res); err != nil {
 				Logger.Printf("failed to recover consumer for tag %s on queue %s on channel %d: %v", tag, config.Queue, ch.id, err)
 				e := TopologyRecoveryEntity{EntityType: TopologyEntityConsumer, EntityName: tag, ChannelID: ch.id, Err: err}
-				if cont, fatal := skipOrAbort(e); !cont {
+				if cont, fatal := skipOrAbort(ch, e); !cont {
 					return skipped, fatal
 				}
 				ch.reopenIfClosed()
