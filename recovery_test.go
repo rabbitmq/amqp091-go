@@ -8,6 +8,7 @@ package amqp091
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/url"
 	"sort"
@@ -4175,4 +4176,434 @@ func TestConnectionRecoveryUsesUpdatedSecret(t *testing.T) {
 	ctl("close_all_user_connections", user, "test")
 
 	waitForConnectionOpen(t, stateChanged)
+}
+
+// deleteBeforeTopologyRecovery deletes queue through ch, on another
+// connection, right before the first topology recovery pass, so that the
+// consumer recorded on it fails to re-subscribe.
+type deleteBeforeTopologyRecovery struct {
+	ch    *Channel
+	queue string
+	once  sync.Once
+	err   error
+}
+
+func (d *deleteBeforeTopologyRecovery) RecoverTopology(conn *Connection, channels []*Channel) ([]TopologyRecoveryEntity, error) {
+	d.once.Do(func() {
+		_, d.err = d.ch.QueueDelete(d.queue, false, false, false)
+	})
+	return (&DefaultTopologyRecovery{}).RecoverTopology(conn, channels)
+}
+
+func waitForRecoverySkipped(t *testing.T, states chan *StateChanged) []TopologyRecoveryEntity {
+	t.Helper()
+	timeout := time.After(30 * time.Second)
+	for {
+		select {
+		case sc := <-states:
+			t.Logf("Connection state changed: %s", sc)
+			if sc.From == StateReconnecting && sc.To == StateOpen {
+				return sc.SkippedTopologyEntities
+			}
+		case <-timeout:
+			t.Fatal("Timeout waiting for connection recovery")
+		}
+	}
+}
+
+func assertOnlyConsumerSkipped(t *testing.T, skipped []TopologyRecoveryEntity, tag string) {
+	t.Helper()
+	var amqpErr *Error
+	if len(skipped) != 1 || skipped[0].EntityType != TopologyEntityConsumer || skipped[0].EntityName != tag ||
+		!errors.As(skipped[0].Err, &amqpErr) || amqpErr.Code != NotFound {
+		t.Fatalf("Expected only consumer %s to be skipped with 404, got %v", tag, skipped)
+	}
+}
+
+// TestConnectionRecoveryResubscribesConsumersCancelledByFailedConsumer checks
+// that the consumers cancelled when a failed re-subscription closes their
+// channel are re-subscribed on the reopened channel.
+func TestConnectionRecoveryResubscribesConsumersCancelledByFailedConsumer(t *testing.T) {
+	const (
+		connName = "test-recovery-resubscribe-cancelled"
+		prefix   = "test-recovery-resubscribe-cancelled-"
+		badQueue = prefix + "bad-q"
+		// Consumers are re-subscribed in tag order, so this one fails last.
+		badTag   = prefix + "z-bad"
+		healthyN = 10
+	)
+	healthyQueue := func(i int) string { return fmt.Sprintf("%sq-%02d", prefix, i) }
+
+	admin := integrationConnection(t, connName+"-admin")
+	defer admin.Close()
+	adminCh, err := admin.Channel()
+	if err != nil {
+		t.Fatalf("Admin channel failed: %v", err)
+	}
+	queues := []string{badQueue}
+	for i := 0; i < healthyN; i++ {
+		queues = append(queues, healthyQueue(i))
+	}
+	for _, q := range queues {
+		_, _ = adminCh.QueueDelete(q, false, false, false)
+		if _, err := adminCh.QueueDeclare(q, true, false, false, false, nil); err != nil {
+			t.Fatalf("QueueDeclare %s failed: %v", q, err)
+		}
+	}
+	defer func() {
+		for _, q := range queues {
+			_, _ = adminCh.QueueDelete(q, false, false, false)
+		}
+	}()
+
+	deleter := &deleteBeforeTopologyRecovery{ch: adminCh, queue: badQueue}
+	properties := NewConnectionProperties()
+	properties.SetClientConnectionName(connName)
+	conn, err := DialConfig(amqpURL, Config{
+		Recovery: &Recovery{
+			ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 5, RetryInterval: time.Second},
+			TopologyRecovery:   deleter,
+		},
+		Locale:     defaultLocale,
+		Properties: properties,
+	})
+	if err != nil {
+		t.Fatalf("DialConfig failed: %v", err)
+	}
+	defer conn.Close()
+
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel failed: %v", err)
+	}
+	deliveries := make([]<-chan Delivery, healthyN)
+	for i := 0; i < healthyN; i++ {
+		deliveries[i], err = ch.Consume(healthyQueue(i), fmt.Sprintf("%sa-%02d", prefix, i), true, false, false, false, nil)
+		if err != nil {
+			t.Fatalf("Consume %d failed: %v", i, err)
+		}
+	}
+	if _, err := ch.Consume(badQueue, badTag, true, false, false, false, nil); err != nil {
+		t.Fatalf("Consume %s failed: %v", badQueue, err)
+	}
+
+	states := make(chan *StateChanged, 16)
+	conn.NotifyStateChange(states)
+	dropConnection(t, connName)
+	skipped := waitForRecoverySkipped(t, states)
+	if deleter.err != nil {
+		t.Fatalf("Deleting %s during recovery failed: %v", badQueue, deleter.err)
+	}
+	assertOnlyConsumerSkipped(t, skipped, badTag)
+
+	for i := 0; i < healthyN; i++ {
+		q, err := adminCh.QueueDeclarePassive(healthyQueue(i), true, false, false, false, nil)
+		if err != nil {
+			t.Fatalf("QueueDeclarePassive %s failed: %v", healthyQueue(i), err)
+		}
+		if q.Consumers != 1 {
+			t.Errorf("Queue %s has %d consumers after recovery, want 1", q.Name, q.Consumers)
+		}
+		if err := adminCh.Publish("", healthyQueue(i), false, false, Publishing{Body: []byte("after")}); err != nil {
+			t.Fatalf("Publish failed: %v", err)
+		}
+		select {
+		case <-deliveries[i]:
+		case <-time.After(5 * time.Second):
+			t.Errorf("Consumer on %s received nothing after recovery", healthyQueue(i))
+		}
+	}
+}
+
+// TestConnectionRecoveryRestoresTopologyDeletedWithCancelledConsumers checks
+// that when a failed re-subscription closes a channel, the auto-delete queues
+// of the consumers it cancels, and the bindings and auto-delete exchanges the
+// broker deletes with them, are redeclared before those consumers are
+// re-subscribed. This includes a binding recorded on another channel and a
+// server-named queue.
+func TestConnectionRecoveryRestoresTopologyDeletedWithCancelledConsumers(t *testing.T) {
+	const (
+		connName = "test-recovery-restore-deleted"
+		prefix   = "test-recovery-restore-deleted-"
+		badQueue = prefix + "bad-q"
+		// Consumers are re-subscribed in tag order, so this one fails last.
+		badTag = prefix + "z-bad"
+		key    = "k"
+	)
+
+	admin := integrationConnection(t, connName+"-admin")
+	defer admin.Close()
+	adminCh, err := admin.Channel()
+	if err != nil {
+		t.Fatalf("Admin channel failed: %v", err)
+	}
+	_, _ = adminCh.QueueDelete(badQueue, false, false, false)
+	if _, err := adminCh.QueueDeclare(badQueue, true, false, false, false, nil); err != nil {
+		t.Fatalf("QueueDeclare %s failed: %v", badQueue, err)
+	}
+	defer func() { _, _ = adminCh.QueueDelete(badQueue, false, false, false) }()
+
+	deleter := &deleteBeforeTopologyRecovery{ch: adminCh, queue: badQueue}
+	properties := NewConnectionProperties()
+	properties.SetClientConnectionName(connName)
+	conn, err := DialConfig(amqpURL, Config{
+		Recovery: &Recovery{
+			ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 5, RetryInterval: time.Second},
+			TopologyRecovery:   deleter,
+		},
+		Locale:     defaultLocale,
+		Properties: properties,
+	})
+	if err != nil {
+		t.Fatalf("DialConfig failed: %v", err)
+	}
+	defer conn.Close()
+
+	ch1, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel failed: %v", err)
+	}
+	ch2, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel failed: %v", err)
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("Topology setup failed: %v", err)
+		}
+	}
+	declareExchange := func(ch *Channel, name string) {
+		t.Helper()
+		must(ch.ExchangeDeclare(name, ExchangeDirect, false, true, false, false, nil))
+	}
+
+	type route struct {
+		exchange   string
+		deliveries <-chan Delivery
+	}
+	var routes []route
+	for i := 0; i < 3; i++ {
+		x, q := fmt.Sprintf("%sx-%d", prefix, i), fmt.Sprintf("%sq-%d", prefix, i)
+		declareExchange(ch1, x)
+		_, err := ch1.QueueDeclare(q, true, true, false, false, nil)
+		must(err)
+		must(ch1.QueueBind(q, key, x, false, nil))
+		d, err := ch1.Consume(q, fmt.Sprintf("%sa-%d", prefix, i), true, false, false, false, nil)
+		must(err)
+		routes = append(routes, route{x, d})
+	}
+
+	// Deleting x-0 removes this exchange's only binding, so it is deleted too.
+	declareExchange(ch1, prefix+"up")
+	must(ch1.ExchangeBind(prefix+"x-0", key, prefix+"up", false, nil))
+	routes = append(routes, route{prefix + "up", routes[0].deliveries})
+
+	declareExchange(ch2, prefix+"x-other")
+	must(ch2.QueueBind(prefix+"q-1", key, prefix+"x-other", false, nil))
+	routes = append(routes, route{prefix + "x-other", routes[1].deliveries})
+
+	declareExchange(ch1, prefix+"x-s")
+	sq, err := ch1.QueueDeclare("", false, true, true, false, nil)
+	must(err)
+	must(ch1.QueueBind(sq.Name, key, prefix+"x-s", false, nil))
+	sd, err := ch1.Consume(sq.Name, prefix+"a-s", true, false, false, false, nil)
+	must(err)
+	routes = append(routes, route{prefix + "x-s", sd})
+
+	_, err = ch1.Consume(badQueue, badTag, true, false, false, false, nil)
+	must(err)
+
+	states := make(chan *StateChanged, 16)
+	conn.NotifyStateChange(states)
+	dropConnection(t, connName)
+	skipped := waitForRecoverySkipped(t, states)
+	if deleter.err != nil {
+		t.Fatalf("Deleting %s during recovery failed: %v", badQueue, deleter.err)
+	}
+	assertOnlyConsumerSkipped(t, skipped, badTag)
+
+	for _, r := range routes {
+		pubCh, err := admin.Channel()
+		if err != nil {
+			t.Fatalf("Publisher channel failed: %v", err)
+		}
+		if err := pubCh.ExchangeDeclarePassive(r.exchange, ExchangeDirect, false, true, false, false, nil); err != nil {
+			t.Errorf("Exchange %s is missing after recovery: %v", r.exchange, err)
+			continue
+		}
+		if err := pubCh.Publish(r.exchange, key, false, false, Publishing{Body: []byte(r.exchange)}); err != nil {
+			t.Fatalf("Publish to %s failed: %v", r.exchange, err)
+		}
+		select {
+		case d, ok := <-r.deliveries:
+			if !ok || string(d.Body) != r.exchange {
+				t.Errorf("Expected the message published to %s, got %q (open: %t)", r.exchange, d.Body, ok)
+			}
+		case <-time.After(5 * time.Second):
+			t.Errorf("Message published to %s was not delivered after recovery", r.exchange)
+		}
+		_ = pubCh.Close()
+	}
+}
+
+// TestChannelRecoveryRestoresTopologyRecordedOnAnotherChannel checks that
+// recovering a channel redeclares an auto-delete queue that another channel
+// declared, after the channel's close cancelled the queue's only consumer and
+// the broker deleted the queue.
+func TestChannelRecoveryRestoresTopologyRecordedOnAnotherChannel(t *testing.T) {
+	const (
+		connName = "test-channel-recovery-other-channel"
+		queue    = connName + "-q"
+	)
+
+	properties := NewConnectionProperties()
+	properties.SetClientConnectionName(connName)
+	conn, err := DialConfig(amqpURL, Config{
+		Recovery: &Recovery{
+			ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 5, RetryInterval: time.Second},
+		},
+		Locale:     defaultLocale,
+		Properties: properties,
+	})
+	if err != nil {
+		t.Fatalf("DialConfig failed: %v", err)
+	}
+	defer conn.Close()
+
+	declaring, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel failed: %v", err)
+	}
+	consuming, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel failed: %v", err)
+	}
+	if _, err := declaring.QueueDeclare(queue, false, true, true, false, nil); err != nil {
+		t.Fatalf("QueueDeclare failed: %v", err)
+	}
+	deliveries, err := consuming.Consume(queue, "", true, false, false, false, nil)
+	if err != nil {
+		t.Fatalf("Consume failed: %v", err)
+	}
+
+	states := make(chan *StateChanged, 16)
+	consuming.NotifyStateChange(states)
+	if _, err := consuming.QueueDeclarePassive(queue+"-missing", false, false, false, false, nil); err == nil {
+		t.Fatal("Expected the passive declare of a missing queue to close the channel")
+	}
+
+	timeout := time.After(10 * time.Second)
+	for recovered := false; !recovered; {
+		select {
+		case sc := <-states:
+			t.Logf("Channel state changed: %s", sc)
+			if sc.From == StateReconnecting && sc.To == StateOpen {
+				if len(sc.SkippedTopologyEntities) != 0 {
+					t.Fatalf("Expected no skipped entities, got %v", sc.SkippedTopologyEntities)
+				}
+				recovered = true
+			}
+		case <-timeout:
+			t.Fatal("Timeout waiting for channel recovery")
+		}
+	}
+
+	if err := declaring.Publish("", queue, false, false, Publishing{Body: []byte("after")}); err != nil {
+		t.Fatalf("Publish failed: %v", err)
+	}
+	select {
+	case d, ok := <-deliveries:
+		if !ok || string(d.Body) != "after" {
+			t.Fatalf("Expected the message published after recovery, got %q (open: %t)", d.Body, ok)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Consumer received nothing after channel recovery")
+	}
+}
+
+// TestChannelRecoveryRedeclaresAutoDeleteExchange checks that a channel
+// recovery restores an auto-delete exchange that the broker deleted with the
+// channel's consumer. Right after the close, the broker can still report the
+// exchange as existing, so each run has only a chance of catching a recovery
+// that redeclares it too early.
+func TestChannelRecoveryRedeclaresAutoDeleteExchange(t *testing.T) {
+	const (
+		connName = "test-channel-recovery-auto-delete-exchange"
+		exchange = connName + "-x"
+		queue    = connName + "-q"
+		key      = "k"
+		runs     = 50
+	)
+
+	admin := integrationConnection(t, connName+"-admin")
+	defer admin.Close()
+
+	properties := NewConnectionProperties()
+	properties.SetClientConnectionName(connName)
+	conn, err := DialConfig(amqpURL, Config{
+		Recovery: &Recovery{
+			ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 5, RetryInterval: time.Second},
+		},
+		Locale:     defaultLocale,
+		Properties: properties,
+	})
+	if err != nil {
+		t.Fatalf("DialConfig failed: %v", err)
+	}
+	defer conn.Close()
+
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel failed: %v", err)
+	}
+	if err := ch.ExchangeDeclare(exchange, ExchangeDirect, false, true, false, false, nil); err != nil {
+		t.Fatalf("ExchangeDeclare failed: %v", err)
+	}
+	if _, err := ch.QueueDeclare(queue, true, true, false, false, nil); err != nil {
+		t.Fatalf("QueueDeclare failed: %v", err)
+	}
+	if err := ch.QueueBind(queue, key, exchange, false, nil); err != nil {
+		t.Fatalf("QueueBind failed: %v", err)
+	}
+	deliveries, err := ch.Consume(queue, "", true, false, false, false, nil)
+	if err != nil {
+		t.Fatalf("Consume failed: %v", err)
+	}
+	states := make(chan *StateChanged, 16)
+	ch.NotifyStateChange(states)
+
+	for run := 0; run < runs; run++ {
+		if _, err := ch.QueueDeclarePassive(queue+"-missing", false, false, false, false, nil); err == nil {
+			t.Fatal("Expected the passive declare of a missing queue to close the channel")
+		}
+		timeout := time.After(10 * time.Second)
+		for recovered := false; !recovered; {
+			select {
+			case sc := <-states:
+				if sc.From == StateReconnecting && sc.To == StateOpen {
+					if len(sc.SkippedTopologyEntities) != 0 {
+						t.Fatalf("Run %d: expected no skipped entities, got %v", run, sc.SkippedTopologyEntities)
+					}
+					recovered = true
+				}
+			case <-timeout:
+				t.Fatalf("Run %d: timeout waiting for channel recovery", run)
+			}
+		}
+
+		pubCh, err := admin.Channel()
+		if err != nil {
+			t.Fatalf("Publisher channel failed: %v", err)
+		}
+		if err := pubCh.Publish(exchange, key, false, false, Publishing{Body: []byte("after")}); err != nil {
+			t.Fatalf("Publish failed: %v", err)
+		}
+		select {
+		case <-deliveries:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("Run %d: message published to %s was not delivered after recovery", run, exchange)
+		}
+		_ = pubCh.Close()
+	}
 }
