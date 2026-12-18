@@ -4446,3 +4446,78 @@ func TestConnectionRecoveryRestoresTopologyDeletedWithCancelledConsumers(t *test
 		_ = pubCh.Close()
 	}
 }
+
+// TestChannelRecoveryRestoresTopologyRecordedOnAnotherChannel checks that
+// recovering a channel redeclares an auto-delete queue that another channel
+// declared, after the channel's close cancelled the queue's only consumer and
+// the broker deleted the queue.
+func TestChannelRecoveryRestoresTopologyRecordedOnAnotherChannel(t *testing.T) {
+	const (
+		connName = "test-channel-recovery-other-channel"
+		queue    = connName + "-q"
+	)
+
+	properties := NewConnectionProperties()
+	properties.SetClientConnectionName(connName)
+	conn, err := DialConfig(amqpURL, Config{
+		Recovery: &Recovery{
+			ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 5, RetryInterval: time.Second},
+		},
+		Locale:     defaultLocale,
+		Properties: properties,
+	})
+	if err != nil {
+		t.Fatalf("DialConfig failed: %v", err)
+	}
+	defer conn.Close()
+
+	declaring, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel failed: %v", err)
+	}
+	consuming, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel failed: %v", err)
+	}
+	if _, err := declaring.QueueDeclare(queue, false, true, true, false, nil); err != nil {
+		t.Fatalf("QueueDeclare failed: %v", err)
+	}
+	deliveries, err := consuming.Consume(queue, "", true, false, false, false, nil)
+	if err != nil {
+		t.Fatalf("Consume failed: %v", err)
+	}
+
+	states := make(chan *StateChanged, 16)
+	consuming.NotifyStateChange(states)
+	if _, err := consuming.QueueDeclarePassive(queue+"-missing", false, false, false, false, nil); err == nil {
+		t.Fatal("Expected the passive declare of a missing queue to close the channel")
+	}
+
+	timeout := time.After(10 * time.Second)
+	for recovered := false; !recovered; {
+		select {
+		case sc := <-states:
+			t.Logf("Channel state changed: %s", sc)
+			if sc.From == StateReconnecting && sc.To == StateOpen {
+				if len(sc.SkippedTopologyEntities) != 0 {
+					t.Fatalf("Expected no skipped entities, got %v", sc.SkippedTopologyEntities)
+				}
+				recovered = true
+			}
+		case <-timeout:
+			t.Fatal("Timeout waiting for channel recovery")
+		}
+	}
+
+	if err := declaring.Publish("", queue, false, false, Publishing{Body: []byte("after")}); err != nil {
+		t.Fatalf("Publish failed: %v", err)
+	}
+	select {
+	case d, ok := <-deliveries:
+		if !ok || string(d.Body) != "after" {
+			t.Fatalf("Expected the message published after recovery, got %q (open: %t)", d.Body, ok)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Consumer received nothing after channel recovery")
+	}
+}

@@ -2657,8 +2657,8 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 	}
 
 	// declare runs steps 1 to 4 for topologyMap. A non-nil reopened is a channel
-	// that a failed consumer closed. It has no consumers yet, so every entity is
-	// declared on it, where a failure cannot cancel any.
+	// reopened while the connection stayed up. It has no consumers yet, so every
+	// entity is declared on it, where a failure cannot cancel any.
 	declare := func(topologyMap map[uint16]*TopologyConfiguration, reopened *Channel) error {
 		channelFor := func(chID uint16) (*Channel, bool) {
 			if reopened != nil {
@@ -2863,7 +2863,15 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 		return nil
 	}
 
-	if fatal := declare(c.topologySnapshot(c.topologyRecoveryMode() == TopologyRecoveryOnlyTransient), nil); fatal != nil {
+	// A channel-level recovery follows a channel close. The close cancelled the
+	// channel's consumers, so the broker may have deleted topology recorded on
+	// other channels. Topology belongs to the connection, so declare all of it
+	// on the recovering channel.
+	var recovering *Channel
+	if cancelCh == nil && len(channels) == 1 {
+		recovering = channels[0]
+	}
+	if fatal := declare(c.topologySnapshot(c.topologyRecoveryMode() == TopologyRecoveryOnlyTransient), recovering); fatal != nil {
 		return skipped, fatal
 	}
 
