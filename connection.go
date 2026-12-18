@@ -2562,7 +2562,7 @@ func (c *Connection) topologySnapshot(transientOnly bool) map[uint16]*TopologyCo
 }
 
 // recoverConnectionTopology re-establishes all tracked AMQP entities on the
-// reconnected channels in dependency order: exchanges → queues → bindings →
+// reconnected channels in dependency order: queues → exchanges → bindings →
 // exchange-to-exchange bindings → consumers.
 //
 // The topology snapshot is cloned under topologyM before any network I/O so the
@@ -2668,31 +2668,15 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 			return ch, ok
 		}
 
-		// 1. Recover exchanges across all channels.
-		for chID, config := range topologyMap {
-			ch, ok := channelFor(chID)
-			if !ok {
-				continue
-			}
-			for _, ec := range config.Exchanges {
-				if !c.exchangeRecordMatches(chID, ec) {
-					Logger.Printf("skipping recovery of exchange %s on channel %d: changed by the application during recovery", ec.Name, chID)
-					continue
-				}
-				replay := ec
-				replay.NoWait = false
-				if err := ch.exchangeDeclare(replay); err != nil {
-					Logger.Printf("failed to recover exchange %s on channel %d: %v", ec.Name, chID, err)
-					e := TopologyRecoveryEntity{EntityType: TopologyEntityExchange, EntityName: ec.Name, ChannelID: chID, Err: err}
-					if cont, fatal := skipOrAbort(ch, e); !cont {
-						return fatal
-					}
-					ch.reopenIfClosed()
-				}
-			}
-		}
-
-		// 2. Recover queues across all channels.
+		// 1. Recover queues across all channels.
+		//
+		// Queues come before exchanges because of a recovery that follows a
+		// channel close. The broker deletes an auto-delete queue that lost its
+		// last consumer, and with it any auto-delete exchange left without
+		// bindings, but an exchange.declare sent right after the close can
+		// still find the exchange and do nothing. A queue.declare is answered
+		// only once the queue's deletion is visible, so by the time the
+		// exchanges are declared the broker reports them as gone.
 		//
 		// nameReplacements collects old→new name mappings for server-generated queues
 		// whose broker-assigned name changed on this reconnect; these are applied to
@@ -2809,6 +2793,30 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 					}
 				}
 				ch.consumers.Unlock()
+			}
+		}
+
+		// 2. Recover exchanges across all channels.
+		for chID, config := range topologyMap {
+			ch, ok := channelFor(chID)
+			if !ok {
+				continue
+			}
+			for _, ec := range config.Exchanges {
+				if !c.exchangeRecordMatches(chID, ec) {
+					Logger.Printf("skipping recovery of exchange %s on channel %d: changed by the application during recovery", ec.Name, chID)
+					continue
+				}
+				replay := ec
+				replay.NoWait = false
+				if err := ch.exchangeDeclare(replay); err != nil {
+					Logger.Printf("failed to recover exchange %s on channel %d: %v", ec.Name, chID, err)
+					e := TopologyRecoveryEntity{EntityType: TopologyEntityExchange, EntityName: ec.Name, ChannelID: chID, Err: err}
+					if cont, fatal := skipOrAbort(ch, e); !cont {
+						return fatal
+					}
+					ch.reopenIfClosed()
+				}
 			}
 		}
 

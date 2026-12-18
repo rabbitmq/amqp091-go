@@ -4521,3 +4521,89 @@ func TestChannelRecoveryRestoresTopologyRecordedOnAnotherChannel(t *testing.T) {
 		t.Fatal("Consumer received nothing after channel recovery")
 	}
 }
+
+// TestChannelRecoveryRedeclaresAutoDeleteExchange checks that a channel
+// recovery restores an auto-delete exchange that the broker deleted with the
+// channel's consumer. Right after the close, the broker can still report the
+// exchange as existing, so each run has only a chance of catching a recovery
+// that redeclares it too early.
+func TestChannelRecoveryRedeclaresAutoDeleteExchange(t *testing.T) {
+	const (
+		connName = "test-channel-recovery-auto-delete-exchange"
+		exchange = connName + "-x"
+		queue    = connName + "-q"
+		key      = "k"
+		runs     = 50
+	)
+
+	admin := integrationConnection(t, connName+"-admin")
+	defer admin.Close()
+
+	properties := NewConnectionProperties()
+	properties.SetClientConnectionName(connName)
+	conn, err := DialConfig(amqpURL, Config{
+		Recovery: &Recovery{
+			ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 5, RetryInterval: time.Second},
+		},
+		Locale:     defaultLocale,
+		Properties: properties,
+	})
+	if err != nil {
+		t.Fatalf("DialConfig failed: %v", err)
+	}
+	defer conn.Close()
+
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel failed: %v", err)
+	}
+	if err := ch.ExchangeDeclare(exchange, ExchangeDirect, false, true, false, false, nil); err != nil {
+		t.Fatalf("ExchangeDeclare failed: %v", err)
+	}
+	if _, err := ch.QueueDeclare(queue, true, true, false, false, nil); err != nil {
+		t.Fatalf("QueueDeclare failed: %v", err)
+	}
+	if err := ch.QueueBind(queue, key, exchange, false, nil); err != nil {
+		t.Fatalf("QueueBind failed: %v", err)
+	}
+	deliveries, err := ch.Consume(queue, "", true, false, false, false, nil)
+	if err != nil {
+		t.Fatalf("Consume failed: %v", err)
+	}
+	states := make(chan *StateChanged, 16)
+	ch.NotifyStateChange(states)
+
+	for run := 0; run < runs; run++ {
+		if _, err := ch.QueueDeclarePassive(queue+"-missing", false, false, false, false, nil); err == nil {
+			t.Fatal("Expected the passive declare of a missing queue to close the channel")
+		}
+		timeout := time.After(10 * time.Second)
+		for recovered := false; !recovered; {
+			select {
+			case sc := <-states:
+				if sc.From == StateReconnecting && sc.To == StateOpen {
+					if len(sc.SkippedTopologyEntities) != 0 {
+						t.Fatalf("Run %d: expected no skipped entities, got %v", run, sc.SkippedTopologyEntities)
+					}
+					recovered = true
+				}
+			case <-timeout:
+				t.Fatalf("Run %d: timeout waiting for channel recovery", run)
+			}
+		}
+
+		pubCh, err := admin.Channel()
+		if err != nil {
+			t.Fatalf("Publisher channel failed: %v", err)
+		}
+		if err := pubCh.Publish(exchange, key, false, false, Publishing{Body: []byte("after")}); err != nil {
+			t.Fatalf("Publish failed: %v", err)
+		}
+		select {
+		case <-deliveries:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("Run %d: message published to %s was not delivered after recovery", run, exchange)
+		}
+		_ = pubCh.Close()
+	}
+}

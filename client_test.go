@@ -1755,8 +1755,8 @@ func TestTopologyReplayKeepsRecordsRemovedDuringReplay(t *testing.T) {
 
 		// Hold each replayed method until the test has removed its record.
 		for _, m := range []struct{ req, res message }{
-			{&exchangeDeclare{}, &exchangeDeclareOk{}},
 			{&queueDeclare{}, &queueDeclareOk{Queue: queue.ActualName}},
+			{&exchangeDeclare{}, &exchangeDeclareOk{}},
 			{&queueBind{}, &queueBindOk{}},
 			{&exchangeBind{}, &exchangeBindOk{}},
 		} {
@@ -1805,8 +1805,8 @@ func TestTopologyReplayKeepsRecordsRemovedDuringReplay(t *testing.T) {
 
 	// The application deletes each entity while its replay waits for the reply.
 	for _, remove := range []func(){
-		func() { c.removeExchange(exchange.Name) },
 		func() { c.removeQueue(queue.ActualName) },
+		func() { c.removeExchange(exchange.Name) },
 		func() { c.removeBinding(binding) },
 		func() { c.removeExchangeBinding(exchangeBinding) },
 	} {
@@ -1834,10 +1834,14 @@ func TestTopologyReplaySkipsRecordsChangedBeforeReplay(t *testing.T) {
 	held := make(chan string)
 	release := make(chan struct{})
 
-	exchanges := []ExchangeConfig{{Name: "ex1", Kind: "direct"}, {Name: "ex2", Kind: "direct"}}
-	removedQueue := QueueConfig{DeclaredName: "q1", ActualName: "q1"}
-	changedQueue := QueueConfig{DeclaredName: "q2", ActualName: "q2"}
-	binding := BindingConfig{Queue: "q3", Key: "k", Exchange: "amq.direct"}
+	queues := []QueueConfig{
+		{DeclaredName: "q1", ActualName: "q1"},
+		{DeclaredName: "q2", ActualName: "q2"},
+		{DeclaredName: "q3", ActualName: "q3"},
+	}
+	removedExchange := ExchangeConfig{Name: "ex1", Kind: "direct"}
+	changedExchange := ExchangeConfig{Name: "ex2", Kind: "direct"}
+	binding := BindingConfig{Queue: "q4", Key: "k", Exchange: "amq.direct"}
 	exchangeBinding := ExchangeBindingConfig{Destination: "amq.topic", Key: "k", Source: "amq.fanout"}
 
 	go func() {
@@ -1847,11 +1851,11 @@ func TestTopologyReplaySkipsRecordsChangedBeforeReplay(t *testing.T) {
 		srv.connectionOpen()
 		srv.channelOpen(1)
 
-		for range exchanges {
+		for range []ExchangeConfig{removedExchange, changedExchange} {
 			srv.recv(1, &exchangeDeclare{})
 			srv.send(1, &exchangeDeclareOk{})
 		}
-		for _, qc := range []QueueConfig{removedQueue, changedQueue} {
+		for _, qc := range queues {
 			srv.recv(1, &queueDeclare{})
 			srv.send(1, &queueDeclareOk{Queue: qc.ActualName})
 		}
@@ -1860,10 +1864,11 @@ func TestTopologyReplaySkipsRecordsChangedBeforeReplay(t *testing.T) {
 		srv.recv(1, &exchangeBind{})
 		srv.send(1, &exchangeBindOk{})
 
-		// Hold the first replayed exchange while the test changes the records.
-		held <- srv.recv(1, &exchangeDeclare{}).(*exchangeDeclare).Exchange
+		// Hold the first replayed queue while the test changes the records.
+		replayed := srv.recv(1, &queueDeclare{}).(*queueDeclare).Queue
+		held <- replayed
 		<-release
-		srv.send(1, &exchangeDeclareOk{})
+		srv.send(1, &queueDeclareOk{Queue: replayed})
 
 		// Every other entity must be skipped, so the next frame is the close.
 		srv.recv(0, &connectionClose{})
@@ -1883,12 +1888,12 @@ func TestTopologyReplaySkipsRecordsChangedBeforeReplay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("could not open channel: %v", err)
 	}
-	for _, ec := range exchanges {
+	for _, ec := range []ExchangeConfig{removedExchange, changedExchange} {
 		if err := ch.ExchangeDeclare(ec.Name, ec.Kind, false, false, false, false, nil); err != nil {
 			t.Fatalf("ExchangeDeclare error: %v", err)
 		}
 	}
-	for _, qc := range []QueueConfig{removedQueue, changedQueue} {
+	for _, qc := range queues {
 		if _, err := ch.QueueDeclare(qc.DeclaredName, false, false, false, false, nil); err != nil {
 			t.Fatalf("QueueDeclare error: %v", err)
 		}
@@ -1909,17 +1914,22 @@ func TestTopologyReplaySkipsRecordsChangedBeforeReplay(t *testing.T) {
 		replayErr <- err
 	}()
 
-	replayedExchange := <-held
-	removedExchange := exchanges[0].Name
-	if replayedExchange == removedExchange {
-		removedExchange = exchanges[1].Name
+	replayedQueue := <-held
+	var notReplayed []QueueConfig
+	for _, qc := range queues {
+		if qc.ActualName != replayedQueue {
+			notReplayed = append(notReplayed, qc)
+		}
 	}
 	// The application deletes or re-declares the entities the replay has not reached yet.
-	c.removeExchange(removedExchange)
-	c.removeQueue(removedQueue.ActualName)
-	redeclared := changedQueue
-	redeclared.Durable = true
-	c.recordQueue(ch.id, redeclared)
+	c.removeQueue(notReplayed[0].ActualName)
+	redeclaredQueue := notReplayed[1]
+	redeclaredQueue.Durable = true
+	c.recordQueue(ch.id, redeclaredQueue)
+	c.removeExchange(removedExchange.Name)
+	redeclaredExchange := changedExchange
+	redeclaredExchange.Durable = true
+	c.recordExchange(ch.id, redeclaredExchange)
 	c.removeBinding(binding)
 	c.removeExchangeBinding(exchangeBinding)
 	close(release)
@@ -1928,11 +1938,12 @@ func TestTopologyReplaySkipsRecordsChangedBeforeReplay(t *testing.T) {
 		t.Fatalf("recoverConnectionTopology error: %v", err)
 	}
 	config := c.getTopologyConfiguration(ch.id, false)
-	if _, ok := config.Exchanges[replayedExchange]; !ok || len(config.Exchanges) != 1 {
-		t.Errorf("expected only exchange %q to stay recorded, got %+v", replayedExchange, config.Exchanges)
+	if _, ok := config.Queues[replayedQueue]; !ok || len(config.Queues) != 2 ||
+		!reflect.DeepEqual(config.Queues[redeclaredQueue.ActualName], redeclaredQueue) {
+		t.Errorf("expected only queue %q and the re-declared queue %+v to stay recorded, got %+v", replayedQueue, redeclaredQueue, config.Queues)
 	}
-	if len(config.Queues) != 1 || !reflect.DeepEqual(config.Queues[redeclared.ActualName], redeclared) {
-		t.Errorf("expected only the re-declared queue %+v to stay recorded, got %+v", redeclared, config.Queues)
+	if len(config.Exchanges) != 1 || !reflect.DeepEqual(config.Exchanges[redeclaredExchange.Name], redeclaredExchange) {
+		t.Errorf("expected only the re-declared exchange %+v to stay recorded, got %+v", redeclaredExchange, config.Exchanges)
 	}
 	if len(config.Bindings) != 0 || len(config.ExchangeBindings) != 0 {
 		t.Errorf("expected removed bindings to stay removed, got %+v and %+v", config.Bindings, config.ExchangeBindings)
