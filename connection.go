@@ -1404,10 +1404,11 @@ func (c *Connection) openTune(config Config, auth Authentication) error {
 	}
 
 	config.Properties["capabilities"] = Table{
-		serverCapabilityConnectionBlocked:    true,
-		serverCapabilityConsumerCancelNotify: true,
-		serverCapabilityBasicNack:            true,
-		serverCapabilityPublisherConfirms:    true,
+		serverCapabilityConnectionBlocked:          true,
+		serverCapabilityConsumerCancelNotify:       true,
+		serverCapabilityBasicNack:                  true,
+		serverCapabilityPublisherConfirms:          true,
+		serverCapabilityAuthenticationFailureClose: true,
 	}
 
 	ok := &connectionStartOk{
