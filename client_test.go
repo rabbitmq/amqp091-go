@@ -485,6 +485,23 @@ func TestOpenDoesNotMutateCallerProvidedProperties(t *testing.T) {
 	}
 }
 
+// The broker only answers a refused login with connection.close when the client
+// advertises authentication_failure_close.
+func TestOpenAdvertisesAuthenticationFailureClose(t *testing.T) {
+	rwc, srv := newSession(t)
+	t.Cleanup(func() { _ = rwc.Close() })
+	go srv.connectionOpen()
+
+	if _, err := Open(rwc, defaultConfig()); err != nil {
+		t.Fatalf("could not create connection: %s", err)
+	}
+
+	capabilities, _ := srv.start.ClientProperties["capabilities"].(Table)
+	if capabilities[serverCapabilityAuthenticationFailureClose] != true {
+		t.Fatalf("expected %s to be advertised, got: %+v", serverCapabilityAuthenticationFailureClose, capabilities)
+	}
+}
+
 // TestOpenCapturesOriginalSASLClone is a follow-up to the fix for
 // https://github.com/rabbitmq/amqp091-go/issues/387: Open must retain an
 // independent clone of the caller-provided Config.SASL candidates so
