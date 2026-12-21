@@ -485,20 +485,56 @@ func TestOpenDoesNotMutateCallerProvidedProperties(t *testing.T) {
 	}
 }
 
-// The broker only answers a refused login with connection.close when the client
-// advertises authentication_failure_close.
-func TestOpenAdvertisesAuthenticationFailureClose(t *testing.T) {
-	rwc, srv := newSession(t)
-	t.Cleanup(func() { _ = rwc.Close() })
-	go srv.connectionOpen()
-
-	if _, err := Open(rwc, defaultConfig()); err != nil {
-		t.Fatalf("could not create connection: %s", err)
+func TestOpenAdvertisesClientCapabilities(t *testing.T) {
+	libraryCapabilities := Table{
+		serverCapabilityConnectionBlocked:          true,
+		serverCapabilityConsumerCancelNotify:       true,
+		serverCapabilityBasicNack:                  true,
+		serverCapabilityPublisherConfirms:          true,
+		serverCapabilityAuthenticationFailureClose: true,
+		serverCapabilityExchangeExchangeBindings:   true,
 	}
 
-	capabilities, _ := srv.start.ClientProperties["capabilities"].(Table)
-	if capabilities[serverCapabilityAuthenticationFailureClose] != true {
-		t.Fatalf("expected %s to be advertised, got: %+v", serverCapabilityAuthenticationFailureClose, capabilities)
+	tests := []struct {
+		name      string
+		requested Table
+		extra     Table
+	}{
+		{name: "library defaults"},
+		{
+			name:      "merged with the caller's",
+			requested: Table{"custom_capability": true, serverCapabilityConnectionBlocked: false},
+			extra:     Table{"custom_capability": true},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rwc, srv := newSession(t)
+			t.Cleanup(func() { _ = rwc.Close() })
+			go srv.connectionOpen()
+
+			config := defaultConfig()
+			if tt.requested != nil {
+				config.Properties = Table{"capabilities": tt.requested}
+			}
+			requestedBefore := Table(cloneMap(tt.requested))
+
+			if _, err := Open(rwc, config); err != nil {
+				t.Fatalf("could not create connection: %s", err)
+			}
+
+			want := Table(cloneMap(libraryCapabilities))
+			for name, value := range tt.extra {
+				want[name] = value
+			}
+			capabilities, _ := srv.start.ClientProperties["capabilities"].(Table)
+			if !reflect.DeepEqual(capabilities, want) {
+				t.Fatalf("expected capabilities %+v, got: %+v", want, capabilities)
+			}
+			if !reflect.DeepEqual(tt.requested, requestedBefore) {
+				t.Fatalf("Open changed the caller-owned capabilities: %+v", tt.requested)
+			}
+		})
 	}
 }
 
