@@ -62,6 +62,10 @@ type consumers struct {
 	sync.Mutex // protects below
 	chans      consumerBuffers
 	configs    consumerConfigs
+	// dones holds, per consumer tag, a channel that is closed once that
+	// consumer is cancelled, replaced by another one using the same tag, or
+	// the consumers are closed.
+	dones map[string]chan struct{}
 }
 
 func makeConsumers() *consumers {
@@ -69,6 +73,7 @@ func makeConsumers() *consumers {
 		closed:  make(chan struct{}),
 		chans:   make(consumerBuffers),
 		configs: make(consumerConfigs),
+		dones:   make(map[string]chan struct{}),
 	}
 }
 
@@ -130,20 +135,27 @@ func (subs *consumers) buffer(in chan *Delivery, out chan Delivery) {
 }
 
 // On key conflict, close the previous channel.
-func (subs *consumers) add(tag string, consumer chan Delivery, config consumerConfig) {
+//
+// The returned channel is closed once this consumer is no longer registered.
+func (subs *consumers) add(tag string, consumer chan Delivery, config consumerConfig) <-chan struct{} {
 	subs.Lock()
 	defer subs.Unlock()
 
 	if prev, found := subs.chans[tag]; found {
 		close(prev)
+		close(subs.dones[tag])
 	}
 
 	in := make(chan *Delivery)
+	done := make(chan struct{})
 	subs.chans[tag] = in
 	subs.configs[tag] = config
+	subs.dones[tag] = done
 
 	subs.Add(1)
 	go subs.buffer(in, consumer)
+
+	return done
 }
 
 func (subs *consumers) cancel(tag string) (found bool) {
@@ -156,6 +168,8 @@ func (subs *consumers) cancel(tag string) (found bool) {
 		delete(subs.chans, tag)
 		delete(subs.configs, tag)
 		close(ch)
+		close(subs.dones[tag])
+		delete(subs.dones, tag)
 	}
 
 	return found
@@ -209,6 +223,8 @@ func (subs *consumers) close() {
 		delete(subs.chans, tag)
 		delete(subs.configs, tag)
 		close(ch)
+		close(subs.dones[tag])
+		delete(subs.dones, tag)
 	}
 
 	subs.Wait()

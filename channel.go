@@ -1671,7 +1671,7 @@ func (ch *Channel) ConsumeWithContext(ctx context.Context, queue, consumer strin
 		NoWait:    noWait,
 		Args:      args,
 	}
-	ch.consumers.add(consumer, deliveries, config)
+	done := ch.consumers.add(consumer, deliveries, config)
 
 	if err := ch.call(req, res); err != nil {
 		ch.consumers.cancel(consumer)
@@ -1680,7 +1680,7 @@ func (ch *Channel) ConsumeWithContext(ctx context.Context, queue, consumer strin
 
 	go func() {
 		select {
-		case <-ch.consumers.closed:
+		case <-done:
 			return
 		case <-ctx.Done():
 			if ch != nil {

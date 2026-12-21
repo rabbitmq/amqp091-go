@@ -1656,6 +1656,85 @@ func TestConsumeEncodeErrorKeepsExistingConsumer(t *testing.T) {
 	}
 }
 
+func TestConsumeWithContextDoesNotCancelConsumerReusingItsTag(t *testing.T) {
+	const tag = "c1"
+
+	rwc, srv := newSession(t)
+	defer rwc.Close()
+
+	methods := make(chan message, 2)
+
+	go func() {
+		srv.connectionOpen()
+		srv.channelOpen(1)
+
+		srv.recv(1, &basicConsume{})
+		srv.send(1, &basicConsumeOk{ConsumerTag: tag})
+		srv.recv(1, &basicCancel{})
+		srv.send(1, &basicCancelOk{ConsumerTag: tag})
+		srv.recv(1, &basicConsume{})
+		srv.send(1, &basicConsumeOk{ConsumerTag: tag})
+
+		// Report every method the client sends after the second consumer
+		// is registered, until the channel is closed.
+		for {
+			frame, err := srv.r.ReadFrame()
+			if err != nil {
+				return
+			}
+			f, ok := frame.(*methodFrame)
+			if !ok {
+				continue
+			}
+			methods <- f.Method
+			if _, ok := f.Method.(*channelClose); ok {
+				srv.send(1, &channelCloseOk{})
+				return
+			}
+		}
+	}()
+
+	c, err := Open(rwc, defaultConfig())
+	if err != nil {
+		t.Fatalf("could not create connection: %v (%s)", c, err)
+	}
+
+	ch, err := c.Channel()
+	if err != nil {
+		t.Fatalf("could not open channel: %v (%s)", ch, err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if _, err := ch.ConsumeWithContext(ctx, "q", tag, false, false, false, false, nil); err != nil {
+		t.Fatalf("unexpected error during first consume: %v", err)
+	}
+	if err := ch.Cancel(tag, false); err != nil {
+		t.Fatalf("unexpected error during cancel: %v", err)
+	}
+	if _, err := ch.ConsumeWithContext(context.Background(), "q", tag, false, false, false, false, nil); err != nil {
+		t.Fatalf("unexpected error during second consume: %v", err)
+	}
+
+	// The first consumer is already gone, so its context must not cancel
+	// the consumer that now uses the same tag.
+	cancel()
+
+	select {
+	case m := <-methods:
+		t.Fatalf("cancelling the context of a cancelled consumer sent %T for the consumer reusing its tag", m)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	if err := ch.Close(); err != nil {
+		t.Fatalf("unexpected error during channel close: %v", err)
+	}
+	if m := <-methods; reflect.TypeOf(m) != reflect.TypeOf(&channelClose{}) {
+		t.Fatalf("expected channel.close, got %T", m)
+	}
+}
+
 func TestQosReplayKeepsQosSetDuringReplay(t *testing.T) {
 	rwc, srv := newSession(t)
 	defer rwc.Close()
