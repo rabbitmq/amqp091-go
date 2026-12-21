@@ -1505,9 +1505,8 @@ Inflight messages, limited by Channel.Qos will be buffered until received from
 the returned chan.
 
 When the Channel or Connection is closed, all buffered and inflight messages will
-be dropped. When autoAck is false, RabbitMQ will requeue messages not acknowledged,
-so dropped messages won't be lost. When autoAck is true, the server has already
-acknowledged them, so dropped messages will be lost.
+be dropped. RabbitMQ requeues them unless autoAck is true, in which case they are
+already acknowledged, so they are lost.
 
 When the consumer tag is cancelled, all inflight messages will be delivered until
 the returned chan is closed.
@@ -1622,9 +1621,8 @@ Inflight messages, limited by Channel.Qos will be buffered until received from
 the returned chan.
 
 When the Channel or Connection is closed, all buffered and inflight messages will
-be dropped. When autoAck is false, RabbitMQ will requeue messages not acknowledged,
-so dropped messages won't be lost. When autoAck is true, the server has already
-acknowledged them, so dropped messages will be lost.
+be dropped. RabbitMQ requeues them unless autoAck is true, in which case they are
+already acknowledged, so they are lost.
 */
 func (ch *Channel) ConsumeWithContext(ctx context.Context, queue, consumer string, autoAck, exclusive, noLocal, noWait bool, args Table) (<-chan Delivery, error) {
 	// When we return from ch.call, there may be a delivery already for the
