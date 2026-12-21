@@ -226,6 +226,9 @@ type Connection struct {
 	// configured.
 	originalSASL []Authentication
 
+	// Preserve the requested channel limit across connection.tune negotiations.
+	requestedChannelMax uint16
+
 	url string // Connection URL stored for recovery
 
 	Major      int      // Server's major version
@@ -467,6 +470,7 @@ func Open(conn io.ReadWriteCloser, config Config) (*Connection, error) {
 	// Before max frame size is negotiated in Tune, the spec sets a ceiling of 4096 bytes
 	c.maxFrameSize.Store(frameMinSize)
 	c.originalSASL = cloneAuthentications(config.SASL)
+	c.requestedChannelMax = config.ChannelMax
 	go c.reader(conn)
 	err := c.open(config)
 	if err == nil {
@@ -1889,7 +1893,9 @@ func (c *Connection) Reconnect() (err error) {
 
 		go c.reader(conn)
 
-		if err = c.open(c.Config); err != nil {
+		config := c.Config
+		config.ChannelMax = c.requestedChannelMax
+		if err = c.open(config); err != nil {
 			Logger.Printf("Connection recovery open error: %v", err)
 			conn.Close()
 			continue

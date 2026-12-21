@@ -2913,3 +2913,69 @@ func TestDialTLSConfigFailureDoesNotDial(t *testing.T) {
 		})
 	}
 }
+
+// A failed handshake must not lower the channel limit for the next attempt.
+func TestReconnectRenegotiatesChannelMax(t *testing.T) {
+	first, initial := newSession(t)
+	second, rejected := newSession(t)
+	third, healthy := newSession(t)
+	negotiated := make(chan uint16, 1)
+	sockets := []io.ReadWriteCloser{first, second, third}
+	for _, socket := range sockets {
+		socket := socket
+		t.Cleanup(func() { socket.Close() })
+	}
+	go initial.connectionOpen()
+	go func() {
+		rejected.expectAMQP()
+		rejected.connectionStart()
+		rejected.send(0, &connectionTune{ChannelMax: 1, FrameMax: 20000, Heartbeat: 10})
+		rejected.recv(0, &rejected.tune)
+		rejected.recv(0, &connectionOpen{})
+		rejected.send(0, &connectionClose{ReplyCode: 530, ReplyText: "connection limit reached"})
+		rejected.recv(0, &connectionCloseOk{})
+	}()
+	go func() {
+		healthy.connectionOpen()
+		negotiated <- healthy.tune.ChannelMax
+		healthy.connectionClose()
+	}()
+	conn, err := DialConfig("amqp://localhost/", Config{
+		ChannelMax: 8,
+		Recovery:   &Recovery{ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 2, RetryInterval: time.Millisecond}},
+		Dial: func(_, _ string) (net.Conn, error) {
+			if len(sockets) == 0 {
+				return nil, io.EOF
+			}
+			socket := sockets[0]
+			sockets = sockets[1:]
+			return fakeNetConn{socket}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	states := make(chan *StateChanged, 4)
+	conn.NotifyStateChange(states)
+	initial.S.Close()
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case change := <-states:
+			if change == nil || change.To == StateClosed {
+				t.Fatalf("recovery failed: %v", change)
+			}
+			if change.To == StateOpen {
+				if got := <-negotiated; got != 8 {
+					t.Errorf("recovered channel_max = %d, want 8", got)
+				}
+				if err := conn.Close(); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+		case <-timeout:
+			t.Fatal("timed out waiting for recovery")
+		}
+	}
+}
