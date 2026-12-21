@@ -103,6 +103,8 @@ type Config struct {
 	// Properties is table of properties that the client advertises to the server.
 	// This is an optional setting - if the application does not set this,
 	// the underlying library will use a generic set of client properties.
+	// A "capabilities" Table is merged with the capabilities the library
+	// advertises, and the library's values take precedence.
 	Properties Table
 
 	// Connection locale that we expect to always be en_US
@@ -1403,14 +1405,23 @@ func (c *Connection) openTune(config Config, auth Authentication) error {
 		config.Properties = cloneMap(config.Properties)
 	}
 
-	config.Properties["capabilities"] = Table{
+	capabilities := Table{}
+	if requested, ok := config.Properties["capabilities"].(Table); ok {
+		for name, value := range requested {
+			capabilities[name] = value
+		}
+	}
+	for name, value := range (Table{
 		serverCapabilityConnectionBlocked:          true,
 		serverCapabilityConsumerCancelNotify:       true,
 		serverCapabilityBasicNack:                  true,
 		serverCapabilityPublisherConfirms:          true,
 		serverCapabilityAuthenticationFailureClose: true,
 		serverCapabilityExchangeExchangeBindings:   true,
+	}) {
+		capabilities[name] = value
 	}
+	config.Properties["capabilities"] = capabilities
 
 	ok := &connectionStartOk{
 		ClientProperties: config.Properties,

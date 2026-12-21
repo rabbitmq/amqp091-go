@@ -508,6 +508,40 @@ func TestOpenAdvertisesClientCapabilities(t *testing.T) {
 	}
 }
 
+func TestOpenMergesCallerProvidedCapabilities(t *testing.T) {
+	rwc, srv := newSession(t)
+	t.Cleanup(func() { _ = rwc.Close() })
+	go srv.connectionOpen()
+
+	requested := Table{
+		"custom_capability":               true,
+		serverCapabilityConnectionBlocked: false,
+	}
+	config := defaultConfig()
+	config.Properties = Table{"capabilities": requested}
+
+	if _, err := Open(rwc, config); err != nil {
+		t.Fatalf("could not create connection: %s", err)
+	}
+
+	want := Table{
+		"custom_capability":                        true,
+		serverCapabilityConnectionBlocked:          true,
+		serverCapabilityConsumerCancelNotify:       true,
+		serverCapabilityBasicNack:                  true,
+		serverCapabilityPublisherConfirms:          true,
+		serverCapabilityAuthenticationFailureClose: true,
+		serverCapabilityExchangeExchangeBindings:   true,
+	}
+	capabilities, _ := srv.start.ClientProperties["capabilities"].(Table)
+	if !reflect.DeepEqual(capabilities, want) {
+		t.Fatalf("expected capabilities %+v, got: %+v", want, capabilities)
+	}
+	if len(requested) != 2 || requested[serverCapabilityConnectionBlocked] != false {
+		t.Fatalf("Open changed the caller-owned capabilities: %+v", requested)
+	}
+}
+
 // TestOpenCapturesOriginalSASLClone is a follow-up to the fix for
 // https://github.com/rabbitmq/amqp091-go/issues/387: Open must retain an
 // independent clone of the caller-provided Config.SASL candidates so
