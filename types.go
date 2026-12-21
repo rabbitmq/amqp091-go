@@ -52,8 +52,9 @@ var (
 	// be negotiated.
 	ErrSASL = &Error{Code: AccessRefused, Reason: "SASL could not negotiate a shared mechanism"}
 
-	// ErrCredentials is returned when the authenticated client is not authorized
-	// to any vhost.
+	// ErrCredentials is returned from Dial when the connection is closed without
+	// a reply during authentication. A login that RabbitMQ refuses is returned
+	// as the broker's own *Error with Code AccessRefused instead.
 	ErrCredentials = &Error{Code: AccessRefused, Reason: "username or password not allowed"}
 
 	// ErrVhost is returned when the authenticated user is not permitted to
