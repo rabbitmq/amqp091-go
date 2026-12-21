@@ -485,9 +485,7 @@ func TestOpenDoesNotMutateCallerProvidedProperties(t *testing.T) {
 	}
 }
 
-// The broker only answers a refused login with connection.close when the client
-// advertises authentication_failure_close.
-func TestOpenAdvertisesAuthenticationFailureClose(t *testing.T) {
+func TestOpenAdvertisesClientCapabilities(t *testing.T) {
 	rwc, srv := newSession(t)
 	t.Cleanup(func() { _ = rwc.Close() })
 	go srv.connectionOpen()
@@ -496,9 +494,17 @@ func TestOpenAdvertisesAuthenticationFailureClose(t *testing.T) {
 		t.Fatalf("could not create connection: %s", err)
 	}
 
+	want := Table{
+		serverCapabilityConnectionBlocked:          true,
+		serverCapabilityConsumerCancelNotify:       true,
+		serverCapabilityBasicNack:                  true,
+		serverCapabilityPublisherConfirms:          true,
+		serverCapabilityAuthenticationFailureClose: true,
+		serverCapabilityExchangeExchangeBindings:   true,
+	}
 	capabilities, _ := srv.start.ClientProperties["capabilities"].(Table)
-	if capabilities[serverCapabilityAuthenticationFailureClose] != true {
-		t.Fatalf("expected %s to be advertised, got: %+v", serverCapabilityAuthenticationFailureClose, capabilities)
+	if !reflect.DeepEqual(capabilities, want) {
+		t.Fatalf("expected capabilities %+v, got: %+v", want, capabilities)
 	}
 }
 

@@ -1409,6 +1409,7 @@ func (c *Connection) openTune(config Config, auth Authentication) error {
 		serverCapabilityBasicNack:                  true,
 		serverCapabilityPublisherConfirms:          true,
 		serverCapabilityAuthenticationFailureClose: true,
+		serverCapabilityExchangeExchangeBindings:   true,
 	}
 
 	ok := &connectionStartOk{
