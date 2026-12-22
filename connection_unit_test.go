@@ -124,40 +124,28 @@ func TestConfigSetSASL(t *testing.T) {
 	}
 }
 
-func TestReconnectRestoresSASLCredentials(t *testing.T) {
-	pa := &PlainAuth{Username: "user", Password: ""} // zeroed out
-	c := &Connection{
-		url:       "amqp://user:mysecretpassword@localhost:5672/",
-		lifeCycle: newLifeCycle(),
-		Config: Config{
-			SASL: []Authentication{pa},
-			Recovery: &Recovery{
-				ReconnectionConfig: &ReconnectionConfig{
-					MaxRetryCount: 1,
-					RetryInterval: 1 * time.Millisecond,
-				},
-			},
-			Dial: func(network, addr string) (net.Conn, error) {
-				return nil, errors.New("mock dial error")
-			},
-		},
+func sessionDialer(transports ...io.ReadWriteCloser) func(string, string) (net.Conn, error) {
+	queue := make(chan io.ReadWriteCloser, len(transports))
+	for _, transport := range transports {
+		queue <- transport
 	}
-	c.closed.Store(true)
-
-	// Trigger Reconnect. It will fail due to the mock dialer, but should restore SASL first
-	_ = c.Reconnect()
-
-	if len(c.Config.SASL) != 1 {
-		t.Fatalf("expected 1 SASL mechanism after Reconnect, got %d", len(c.Config.SASL))
+	return func(string, string) (net.Conn, error) {
+		select {
+		case transport := <-queue:
+			return fakeNetConn{transport}, nil
+		default:
+			return nil, errors.New("no broker left to dial")
+		}
 	}
+}
 
-	restoredPa, ok := c.Config.SASL[0].(*PlainAuth)
-	if !ok {
-		t.Fatalf("expected PlainAuth after Reconnect, got %T", c.Config.SASL[0])
-	}
-
-	if restoredPa.Username != "user" || restoredPa.Password != "mysecretpassword" {
-		t.Errorf("expected restored credentials to be user:mysecretpassword, got %s:%s", restoredPa.Username, restoredPa.Password)
+func dropAndAwaitRecovery(t *testing.T, conn *Connection, broker *server) {
+	t.Helper()
+	states := make(chan *StateChanged, 10)
+	conn.NotifyStateChange(states)
+	_ = broker.S.Close()
+	if waitForLifeCycleState(t, states, StateOpen, StateClosed) != StateOpen {
+		t.Fatal("recovery gave up")
 	}
 }
 
@@ -172,91 +160,163 @@ type customAuth struct {
 func (a *customAuth) Mechanism() string { return "CUSTOM" }
 func (a *customAuth) Response() string  { return a.token }
 
-// TestReconnectRestoresCustomSASLFromOriginalClone is a follow-up to the fix
-// for https://github.com/rabbitmq/amqp091-go/issues/387: Reconnect() must
-// restore Config.SASL from the clone captured at initial Open
-// (c.originalSASL), not re-derive it from the connection URL, so custom
-// Authentication implementations survive reconnects.
-func TestReconnectRestoresCustomSASLFromOriginalClone(t *testing.T) {
-	custom := &customAuth{token: "opaque-token"}
-	c := &Connection{
-		url:       "amqp://guest:guest@localhost:5672/",
-		lifeCycle: newLifeCycle(),
-		Config: Config{
-			Recovery: &Recovery{
-				ReconnectionConfig: &ReconnectionConfig{
-					MaxRetryCount: 1,
-					RetryInterval: 1 * time.Millisecond,
-				},
-			},
-			Dial: func(network, addr string) (net.Conn, error) {
-				return nil, errors.New("mock dial error")
-			},
+// The handshake narrows Config.SASL to the chosen mechanism and clears its
+// password, so recovery has to authenticate with the requested candidates.
+func TestReconnectAuthenticatesWithRequestedSASL(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		url  string
+		sasl []Authentication
+		want Authentication
+	}{
+		{
+			name: "credentials from the URL",
+			url:  "amqp://user:secret@localhost/",
+			want: &PlainAuth{Username: "user", Password: "secret"},
 		},
-		originalSASL: []Authentication{custom},
-	}
-	c.closed.Store(true)
+		{
+			name: "PlainAuth differing from the URL",
+			url:  "amqp://urluser:urlpassword@localhost/",
+			sasl: []Authentication{&PlainAuth{Username: "vault-user", Password: "vault-password"}},
+			want: &PlainAuth{Username: "vault-user", Password: "vault-password"},
+		},
+		{
+			name: "custom mechanism",
+			url:  "amqp://guest:guest@localhost/",
+			sasl: []Authentication{&customAuth{token: "opaque-token"}},
+			want: &customAuth{token: "opaque-token"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first, initial := newSession(t)
+			second, recovered := newSession(t)
+			third, recoveredAgain := newSession(t)
+			t.Cleanup(func() {
+				_ = first.Close()
+				_ = second.Close()
+				_ = third.Close()
+			})
 
-	// Trigger Reconnect. It will fail due to the mock dialer, but should
-	// restore SASL from originalSASL first.
-	_ = c.Reconnect()
+			open := func(broker *server) {
+				broker.expectAMQP()
+				broker.connectionStartWithMechanisms(tc.want.Mechanism(), true)
+				broker.connectionTune()
+				broker.recv(0, &connectionOpen{})
+				broker.send(0, &connectionOpenOk{})
+			}
+			go open(initial)
+			startOk := make(chan connectionStartOk)
+			go func() {
+				open(recovered)
+				startOk <- recovered.start
+			}()
+			go func() {
+				open(recoveredAgain)
+				startOk <- recoveredAgain.start
+				recoveredAgain.connectionClose()
+			}()
 
-	if len(c.Config.SASL) != 1 {
-		t.Fatalf("expected 1 SASL mechanism after Reconnect, got %d", len(c.Config.SASL))
-	}
+			conn, err := DialConfig(tc.url, Config{
+				SASL: tc.sasl,
+				Dial: sessionDialer(first, second, third),
+				Recovery: &Recovery{
+					ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 1, RetryInterval: time.Millisecond},
+				},
+			})
+			if err != nil {
+				t.Fatalf("DialConfig: %v", err)
+			}
 
-	restored, ok := c.Config.SASL[0].(*customAuth)
-	if !ok {
-		t.Fatalf("expected *customAuth after Reconnect, got %T", c.Config.SASL[0])
-	}
-
-	if restored.token != "opaque-token" {
-		t.Errorf("expected custom auth token to survive Reconnect, got %q", restored.token)
+			// The second recovery fails if the first one cleared the requested password.
+			for _, broker := range []*server{initial, recovered} {
+				dropAndAwaitRecovery(t, conn, broker)
+				got := <-startOk
+				if got.Mechanism != tc.want.Mechanism() || got.Response != tc.want.Response() {
+					t.Errorf("recovery authenticated with %s %q, want %s %q",
+						got.Mechanism, got.Response, tc.want.Mechanism(), tc.want.Response())
+				}
+			}
+			if err := conn.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+		})
 	}
 }
 
-// TestReconnectRestoresOutOfBandPlainAuthOverURL is a follow-up to the fix
-// for https://github.com/rabbitmq/amqp091-go/issues/387: when the caller's
-// PlainAuth credentials were supplied out-of-band (e.g. from secret
-// management) and differ from whatever is embedded in the connection URL,
-// Reconnect() must restore the caller's credentials, not the URL's.
-func TestReconnectRestoresOutOfBandPlainAuthOverURL(t *testing.T) {
-	pa := &PlainAuth{Username: "vault-user", Password: "vault-password"}
-	c := &Connection{
-		url:       "amqp://urluser:urlpassword@localhost:5672/",
-		lifeCycle: newLifeCycle(),
-		Config: Config{
-			Recovery: &Recovery{
-				ReconnectionConfig: &ReconnectionConfig{
-					MaxRetryCount: 1,
-					RetryInterval: 1 * time.Millisecond,
-				},
-			},
-			Dial: func(network, addr string) (net.Conn, error) {
-				return nil, errors.New("mock dial error")
-			},
+// Config holds the tuning negotiated with the last broker, even one that went
+// on to refuse connection.open, so recovery has to negotiate from the
+// requested values.
+func TestReconnectNegotiatesFromRequestedTuning(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		url    string
+		config Config
+		want   connectionTuneOk
+	}{
+		{
+			name:   "explicit limits",
+			url:    "amqp://localhost/",
+			config: Config{ChannelMax: 8, FrameSize: 16384, Heartbeat: 8 * time.Second},
+			want:   connectionTuneOk{ChannelMax: 8, FrameMax: 16384, Heartbeat: 8},
 		},
-		originalSASL: []Authentication{pa},
-	}
-	c.closed.Store(true)
+		{
+			name:   "limits left to the broker",
+			url:    "amqp://localhost/?heartbeat=0",
+			config: Config{FrameSize: FrameSizeUnlimited},
+			want:   connectionTuneOk{ChannelMax: 20, FrameMax: 40000, Heartbeat: 20},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first, initial := newSession(t)
+			second, refusing := newSession(t)
+			third, healthy := newSession(t)
+			t.Cleanup(func() {
+				_ = first.Close()
+				_ = second.Close()
+				_ = third.Close()
+			})
 
-	_ = c.Reconnect()
+			tune := func(broker *server, proposal connectionTune) {
+				broker.expectAMQP()
+				broker.connectionStart()
+				broker.send(0, &proposal)
+				broker.recv(0, &broker.tune)
+				broker.recv(0, &connectionOpen{})
+			}
+			go initial.connectionOpen()
+			go func() {
+				tune(refusing, connectionTune{ChannelMax: 1, FrameMax: frameMinSize, Heartbeat: 1})
+				refusing.send(0, &connectionClose{ReplyCode: NotAllowed, ReplyText: "connection limit reached"})
+				refusing.recv(0, &connectionCloseOk{})
+			}()
+			// The healthy broker proposes more than the initial one, which tells the
+			// requested tuning apart from the tuning negotiated on the first connection.
+			tuneOk := make(chan connectionTuneOk, 1)
+			go func() {
+				tune(healthy, connectionTune{ChannelMax: 20, FrameMax: 40000, Heartbeat: 20})
+				healthy.send(0, &connectionOpenOk{})
+				tuneOk <- healthy.tune
+				healthy.connectionClose()
+			}()
 
-	if len(c.Config.SASL) != 1 {
-		t.Fatalf("expected 1 SASL mechanism after Reconnect, got %d", len(c.Config.SASL))
-	}
+			config := tc.config
+			config.Dial = sessionDialer(first, second, third)
+			config.Recovery = &Recovery{
+				ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 2, RetryInterval: time.Millisecond},
+			}
+			conn, err := DialConfig(tc.url, config)
+			if err != nil {
+				t.Fatalf("DialConfig: %v", err)
+			}
+			dropAndAwaitRecovery(t, conn, initial)
 
-	restored, ok := c.Config.SASL[0].(*PlainAuth)
-	if !ok {
-		t.Fatalf("expected *PlainAuth after Reconnect, got %T", c.Config.SASL[0])
-	}
-
-	if restored == pa {
-		t.Fatal("expected Reconnect to restore a clone, not the retained originalSASL pointer")
-	}
-
-	if restored.Username != "vault-user" || restored.Password != "vault-password" {
-		t.Errorf("expected out-of-band credentials vault-user:vault-password to survive Reconnect, got %s:%s", restored.Username, restored.Password)
+			if got := <-tuneOk; got != tc.want {
+				t.Errorf("recovery sent tune-ok %+v, want %+v", got, tc.want)
+			}
+			if err := conn.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+		})
 	}
 }
 
@@ -485,9 +545,8 @@ func TestCloseWaitsForInFlightReconnectThenClosesRecoveredConnection(t *testing.
 		close:                 make(chan struct{}),
 		deadlines:             make(chan readDeadliner, 100),
 		lifeCycle:             newLifeCycle(),
+		requested:             defaultConfig(),
 		Config: Config{
-			Vhost:  "/",
-			Locale: defaultLocale,
 			Recovery: &Recovery{
 				ReconnectionConfig: &ReconnectionConfig{
 					MaxRetryCount: 3,
