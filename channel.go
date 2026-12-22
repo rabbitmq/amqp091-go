@@ -6,6 +6,7 @@
 package amqp091
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math"
@@ -116,9 +117,11 @@ type Channel struct {
 	recv func(*Channel, frame)
 
 	// Current state for frame re-assembly, only mutated from recv
-	message messageWithContent
-	header  *headerFrame
-	body    []byte
+	message  messageWithContent
+	header   *headerFrame
+	body     []byte
+	parts    [][]byte
+	received uint64
 
 	reconnecting sync.Mutex // Mutex for reconnecting channel.
 	lifeCycle    *lifeCycle // The current state of the channel.
@@ -633,6 +636,8 @@ func (ch *Channel) recvMethod(f frame) {
 	case *methodFrame:
 		if msg, ok := frame.Method.(messageWithContent); ok {
 			ch.body = make([]byte, 0)
+			ch.parts = nil
+			ch.received = 0
 			ch.message = msg
 			ch.transition((*Channel).recvHeader)
 			return
@@ -694,21 +699,12 @@ func (ch *Channel) recvContent(f frame) {
 		ch.transition((*Channel).recvMethod)
 
 	case *bodyFrame:
-		if cap(ch.body) == 0 {
-			// The declared size is peer-controlled, so bound it even with unlimited framing.
-			limit := uint64(defaultFrameSize)
-			if fs := ch.connection.Config.FrameSize; fs > 0 {
-				limit = uint64(fs)
+		ch.appendBody(frame.Body)
+		if ch.received >= ch.header.Size {
+			if len(ch.parts) > 0 {
+				ch.body = bytes.Join(append(ch.parts, ch.body), nil)
+				ch.parts = nil
 			}
-			hint := ch.header.Size
-			if hint > limit {
-				hint = limit
-			}
-			ch.body = make([]byte, 0, hint)
-		}
-		ch.body = append(ch.body, frame.Body...)
-
-		if uint64(len(ch.body)) >= ch.header.Size {
 			ch.message.setContent(ch.header.Properties, ch.body)
 			ch.dispatch(ch.message) // termination state
 			ch.transition((*Channel).recvMethod)
@@ -720,6 +716,33 @@ func (ch *Channel) recvContent(f frame) {
 	default:
 		panic("unexpected frame type")
 	}
+}
+
+func (ch *Channel) appendBody(body []byte) {
+	ch.received += uint64(len(body))
+	// parseBodyFrame gives each frame its own storage. Keep large chunks
+	// for one final join and coalesce small frames to bound slice overhead.
+	if len(ch.body) >= readAllocChunk && len(body) > cap(ch.body)-len(ch.body) {
+		ch.parts = append(ch.parts, ch.body)
+		ch.body = nil
+	}
+	if len(ch.body) == 0 && (len(body) >= readAllocChunk || ch.received == ch.header.Size) {
+		ch.body = body
+		return
+	}
+	if cap(ch.body) == 0 {
+		// The declared size is peer-controlled, so bound it even with unlimited framing.
+		limit := uint64(defaultFrameSize)
+		if fs := ch.connection.Config.FrameSize; fs > 0 {
+			limit = uint64(fs)
+		}
+		hint := ch.header.Size
+		if hint > limit {
+			hint = limit
+		}
+		ch.body = make([]byte, 0, hint)
+	}
+	ch.body = append(ch.body, body...)
 }
 
 /*
