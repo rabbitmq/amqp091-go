@@ -542,3 +542,74 @@ func TestAcknowledgementsDropStaleDeliveryTags(t *testing.T) {
 		t.Fatal("timeout waiting for the server to finish")
 	}
 }
+
+func (ch *Channel) receiveBodyForTest(size int, frames ...[]byte) []byte {
+	ch.recvMethod(&methodFrame{Method: &basicGetOk{}})
+	ch.recvHeader(&headerFrame{Size: uint64(size)})
+	for _, body := range frames {
+		ch.recvContent(&bodyFrame{Body: body})
+	}
+	return (<-ch.rpc).(*basicGetOk).Body
+}
+
+func TestRecvContentBodyOwnership(t *testing.T) {
+	ch := newChannel(&Connection{}, 1)
+	ch.rpc = make(chan message, 1)
+	single := []byte("single frame")
+	got := ch.receiveBodyForTest(len(single), single)
+	if len(got) != len(single) || &got[0] != &single[0] {
+		t.Fatal("copied a complete body frame")
+	}
+
+	a := bytes.Repeat([]byte("a"), defaultFrameSize-frameHeaderSize)
+	b := bytes.Repeat([]byte("b"), readAllocChunk)
+	parts := [][]byte{a, b, []byte("tail"), a, []byte("end")}
+	want := bytes.Join(parts, nil)
+	multi := ch.receiveBodyForTest(len(want), parts...)
+	ch.receiveBodyForTest(0)
+	if !bytes.Equal(multi, want) || string(got) != "single frame" {
+		t.Fatal("delivery contents changed")
+	}
+}
+
+func TestRecvContentInterruptedBody(t *testing.T) {
+	ch := newChannel(&Connection{}, 1)
+	ch.rpc = make(chan message, 1)
+	ch.recvMethod(&methodFrame{Method: &basicGetOk{}})
+	ch.recvHeader(&headerFrame{Size: math.MaxUint64})
+	ch.recvContent(&bodyFrame{Body: make([]byte, readAllocChunk)})
+	ch.recvContent(&bodyFrame{Body: make([]byte, readAllocChunk)})
+	ch.recvContent(&methodFrame{Method: &basicGetOk{}})
+	ch.recvHeader(&headerFrame{Size: 3})
+	ch.recvContent(&bodyFrame{Body: []byte("new")})
+	if got := (<-ch.rpc).(*basicGetOk).Body; string(got) != "new" {
+		t.Fatalf("interrupted message leaked into next delivery: %d bytes", len(got))
+	}
+}
+
+func BenchmarkRecvContentSingleFrame(b *testing.B) {
+	ch := newChannel(&Connection{}, 1)
+	ch.rpc = make(chan message, 1)
+	body := make([]byte, 4096)
+	b.SetBytes(int64(len(body)))
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		ch.receiveBodyForTest(len(body), body)
+	}
+}
+
+func BenchmarkRecvContentMultiFrame(b *testing.B) {
+	ch := newChannel(&Connection{}, 1)
+	ch.rpc = make(chan message, 1)
+	frames := make([][]byte, 8)
+	for i := range frames {
+		frames[i] = make([]byte, defaultFrameSize-frameHeaderSize)
+	}
+	size := len(frames) * len(frames[0])
+	b.SetBytes(int64(size))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ch.receiveBodyForTest(size, frames...)
+	}
+}
