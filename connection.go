@@ -217,14 +217,12 @@ type Connection struct {
 
 	Config Config // The negotiated Config after connection.open
 
-	// originalSASL is a clone of the caller-provided Config.SASL candidates,
-	// captured at initial Open, before openStart narrows Config.SASL down to
-	// the single chosen (and cloned) mechanism and before openComplete zeroes
-	// its credentials. UpdateSecret replaces the passwords. Reconnect()
-	// restores Config.SASL from this instead of re-deriving credentials from
-	// the URL, so it honors whatever Authentication the caller actually
-	// configured.
-	originalSASL []Authentication
+	// requested is the Config that Open was called with, holding a clone of
+	// its SASL candidates. Reconnect() starts every handshake from it, because
+	// the handshake overwrites Config with the negotiated tuning, the single
+	// chosen SASL mechanism and, in openComplete, zeroed credentials.
+	// UpdateSecret replaces the passwords.
+	requested Config
 
 	url string // Connection URL stored for recovery
 
@@ -466,7 +464,8 @@ func Open(conn io.ReadWriteCloser, config Config) (*Connection, error) {
 	}
 	// Before max frame size is negotiated in Tune, the spec sets a ceiling of 4096 bytes
 	c.maxFrameSize.Store(frameMinSize)
-	c.originalSASL = cloneAuthentications(config.SASL)
+	c.requested = config
+	c.requested.SASL = cloneAuthentications(config.SASL)
 	go c.reader(conn)
 	err := c.open(config)
 	if err == nil {
@@ -496,18 +495,18 @@ func (c *Connection) UpdateSecret(newSecret, reason string) error {
 	}, &connectionUpdateSecretOk{}); err != nil {
 		return err
 	}
-	c.updateOriginalSASL(newSecret)
+	c.updateRequestedSecret(newSecret)
 	return nil
 }
 
-// updateOriginalSASL replaces the password in the credentials that Reconnect()
-// restores. It swaps in a new slice so a Reconnect() already holding the old
-// one never sees it change.
-func (c *Connection) updateOriginalSASL(secret string) {
+// updateRequestedSecret replaces the password in the credentials that
+// Reconnect() authenticates with. It swaps in a new slice so a Reconnect()
+// already holding the old one never sees it change.
+func (c *Connection) updateRequestedSecret(secret string) {
 	c.m.Lock()
 	defer c.m.Unlock()
 
-	auths := cloneAuthentications(c.originalSASL)
+	auths := cloneAuthentications(c.requested.SASL)
 	for _, auth := range auths {
 		switch a := auth.(type) {
 		case *PlainAuth:
@@ -516,7 +515,7 @@ func (c *Connection) updateOriginalSASL(secret string) {
 			a.Password = secret
 		}
 	}
-	c.originalSASL = auths
+	c.requested.SASL = auths
 }
 
 /*
@@ -1387,8 +1386,7 @@ func (c *Connection) openStart(config Config) error {
 
 	// Save this mechanism off as the one we chose. Clone it so that the
 	// credential zeroing in openComplete does not mutate the caller-owned
-	// Authentication stored in the original Config.SASL, which callers may
-	// reuse across DialConfig calls (e.g. on reconnect).
+	// Authentication or c.requested.SASL, which every Reconnect() reuses.
 	auth = cloneAuthentication(auth)
 	c.Config.SASL = []Authentication{auth}
 
@@ -1809,32 +1807,6 @@ func (c *Connection) Reconnect() (err error) {
 			dialer = DefaultDial(uri.connectionTimeout())
 		}
 
-		// Restore SASL from the clone captured at initial Open, before the
-		// caller-provided credentials were narrowed/zeroed out, so recovery
-		// honors whatever Authentication the caller actually configured.
-		// Only fall back to deriving credentials from the URL if none was
-		// ever configured, matching setSASL's own "if not already set"
-		// contract.
-		c.m.Lock()
-		originalSASL := c.originalSASL
-		c.m.Unlock()
-
-		if len(originalSASL) > 0 {
-			// Clone again rather than aliasing c.originalSASL directly:
-			// Config.SASL is a public field, so external code (or a future
-			// change here) could read/mutate conn.Config.SASL in place. If
-			// that slice were originalSASL itself, such a mutation would
-			// permanently corrupt the retained original and break every
-			// later reconnect, not just this attempt.
-			c.Config.SASL = cloneAuthentications(originalSASL)
-		} else {
-			c.Config.SASL = nil
-			if err = c.Config.setSASL(uri); err != nil {
-				Logger.Printf("Connection recovery failed to set SASL: %v", err)
-				return err
-			}
-		}
-
 		addr := net.JoinHostPort(uri.Host, strconv.FormatInt(int64(uri.Port), 10))
 
 		conn, err = dialer("tcp", addr)
@@ -1883,13 +1855,17 @@ func (c *Connection) Reconnect() (err error) {
 
 		c.resetState()
 
+		// Config holds what earlier connections negotiated, so the handshake
+		// starts from the requested Config again.
+		config := c.requested
+
 		c.m.Unlock()
 		c.closeM.Unlock()
 		c.destructorM.Unlock()
 
 		go c.reader(conn)
 
-		if err = c.open(c.Config); err != nil {
+		if err = c.open(config); err != nil {
 			Logger.Printf("Connection recovery open error: %v", err)
 			conn.Close()
 			continue
