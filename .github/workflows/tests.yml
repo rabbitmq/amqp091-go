@@ -31,7 +31,7 @@ jobs:
       - name: Install and start RabbitMQ
         run: ./.ci/install.ps1
       - name: Tests
-        run: go test -cpu 1,2 -race -v -tags integration
+        run: go test -cpu 1,2 -race -v -tags integration -timeout 20m
   build-linux:
     name: build/test on ubuntu-latest
     runs-on: ubuntu-latest

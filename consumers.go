@@ -42,8 +42,9 @@ type consumerConfig struct {
 	AutoAck   bool
 	Exclusive bool
 	NoLocal   bool
-	NoWait    bool
-	Args      Table
+	// NoWait is not replayed: recovery always waits for basic.consume-ok.
+	NoWait bool
+	Args   Table
 }
 
 type consumerBuffers map[string]chan *Delivery

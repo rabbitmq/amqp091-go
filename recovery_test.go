@@ -7,7 +7,12 @@ package amqp091
 
 import (
 	"context"
+	"errors"
+	"net"
 	"net/url"
+	"sort"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -448,6 +453,42 @@ func TestConnectionRecoveryCustomSASLPlainAuth(t *testing.T) {
 	}
 }
 
+// waitFor retries condition until it returns nil. Once timeout elapses, even
+// during an attempt, it fails the test with the last attempt's error. condition
+// runs on another goroutine, so it must not use t.
+func waitFor(t *testing.T, timeout time.Duration, what string, condition func() error) {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	lastErr := errors.New("the first attempt did not return")
+	for {
+		attempt := make(chan error, 1)
+		go func() { attempt <- condition() }()
+		select {
+		case lastErr = <-attempt:
+			if lastErr == nil {
+				return
+			}
+		case <-timer.C:
+			// Let a slow attempt finish before the test's deferred cleanup runs.
+			select {
+			case err := <-attempt:
+				if err == nil {
+					return
+				}
+				lastErr = err
+			case <-time.After(5 * time.Second):
+			}
+			t.Fatalf("Timed out after %v waiting for %s: %v", timeout, what, lastErr)
+		}
+		select {
+		case <-time.After(200 * time.Millisecond):
+		case <-timer.C:
+			t.Fatalf("Timed out after %v waiting for %s: %v", timeout, what, lastErr)
+		}
+	}
+}
+
 func dropConnection(t *testing.T, name string) {
 	var targetConnName string
 	loopDeadline := time.Now().Add(10 * time.Second)
@@ -472,6 +513,30 @@ func dropConnection(t *testing.T, name string) {
 	if err != nil {
 		t.Fatalf("DropConnection failed: %v", err)
 	}
+}
+
+// waitForEntityAbsent retries a passive declare, on a new channel each time,
+// until the broker reports the entity as not found. Exclusive and auto-delete
+// queues, and auto-delete exchanges that lose their last binding, can still be
+// found for a short time after the event that deletes them.
+func waitForEntityAbsent(t *testing.T, conn *Connection, name string, passiveDeclare func(*Channel) error) {
+	t.Helper()
+	waitFor(t, 10*time.Second, name+" to be absent", func() error {
+		ch, err := conn.Channel()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = ch.Close() }()
+		err = passiveDeclare(ch)
+		if err == nil {
+			return errors.New("it still exists")
+		}
+		if amqpErr, ok := err.(*Error); ok && amqpErr.Code == NotFound {
+			return nil
+		}
+		return err
+	})
+	t.Logf("Confirmed %s is absent", name)
 }
 
 func waitForConnectionOpen(t *testing.T, stateChanged chan *StateChanged) {
@@ -1951,35 +2016,13 @@ func TestConnectionRecoveryTopologyDisabled(t *testing.T) {
 	}
 	defer freshConn.Close()
 
-	checkTransientExCh, err := freshConn.Channel()
-	if err != nil {
-		t.Fatalf("verification Channel for transient exchange check failed: %v", err)
-	}
-	defer checkTransientExCh.Close()
-	err = checkTransientExCh.ExchangeDeclarePassive(transientExchange, "direct", false, true, false, false, nil)
-	if err == nil {
-		t.Fatalf("Expected transient exchange %q to be absent after TopologyRecoveryDisabled, but it exists", transientExchange)
-	}
-	amqpErr, ok := err.(*Error)
-	if !ok || amqpErr.Code != NotFound {
-		t.Fatalf("Expected NotFound (404) for absent transient exchange, got: %v", err)
-	}
-	t.Logf("Confirmed transient exchange %q is absent after TopologyRecoveryDisabled", transientExchange)
-
-	checkTransientQCh, err := freshConn.Channel()
-	if err != nil {
-		t.Fatalf("verification Channel for transient queue check failed: %v", err)
-	}
-	defer checkTransientQCh.Close()
-	_, err = checkTransientQCh.QueueDeclarePassive(transientQueue, false, false, true, false, nil)
-	if err == nil {
-		t.Fatalf("Expected transient queue %q to be absent after TopologyRecoveryDisabled, but it exists", transientQueue)
-	}
-	amqpErr, ok = err.(*Error)
-	if !ok || amqpErr.Code != NotFound {
-		t.Fatalf("Expected NotFound (404) for absent transient queue, got: %v", err)
-	}
-	t.Logf("Confirmed transient queue %q is absent after TopologyRecoveryDisabled", transientQueue)
+	waitForEntityAbsent(t, freshConn, "transient exchange "+transientExchange, func(c *Channel) error {
+		return c.ExchangeDeclarePassive(transientExchange, "direct", false, true, false, false, nil)
+	})
+	waitForEntityAbsent(t, freshConn, "transient queue "+transientQueue, func(c *Channel) error {
+		_, err := c.QueueDeclarePassive(transientQueue, false, false, true, false, nil)
+		return err
+	})
 
 	// Verify durable entities are still present (broker retained them).
 	checkDurableCh, err := conn.Channel()
@@ -2459,35 +2502,13 @@ func TestConnectionRecoveryAutoDeleteTopologyForgotten(t *testing.T) {
 	}
 	defer checkConn.Close()
 
-	checkQCh, err := checkConn.Channel()
-	if err != nil {
-		t.Fatalf("verification channel for queue check failed: %v", err)
-	}
-	defer checkQCh.Close()
-	_, err = checkQCh.QueueDeclarePassive(adQueue, false, true, true, false, nil)
-	if err == nil {
-		t.Fatalf("Expected auto-delete queue %q to be absent after recovery (was forgotten), but it exists", adQueue)
-	}
-	amqpErr, ok := err.(*Error)
-	if !ok || amqpErr.Code != NotFound {
-		t.Fatalf("Expected NotFound (404) for absent auto-delete queue, got: %v", err)
-	}
-	t.Logf("Confirmed auto-delete queue %q was NOT re-declared during recovery", adQueue)
-
-	checkExCh, err := checkConn.Channel()
-	if err != nil {
-		t.Fatalf("verification channel for exchange check failed: %v", err)
-	}
-	defer checkExCh.Close()
-	err = checkExCh.ExchangeDeclarePassive(adQueueExchange, "direct", false, true, false, false, nil)
-	if err == nil {
-		t.Fatalf("Expected auto-delete exchange %q to be absent after recovery (was forgotten), but it exists", adQueueExchange)
-	}
-	amqpErr, ok = err.(*Error)
-	if !ok || amqpErr.Code != NotFound {
-		t.Fatalf("Expected NotFound (404) for absent auto-delete exchange, got: %v", err)
-	}
-	t.Logf("Confirmed auto-delete exchange %q was NOT re-declared during recovery", adQueueExchange)
+	waitForEntityAbsent(t, checkConn, "auto-delete queue "+adQueue, func(c *Channel) error {
+		_, err := c.QueueDeclarePassive(adQueue, false, true, true, false, nil)
+		return err
+	})
+	waitForEntityAbsent(t, checkConn, "auto-delete exchange "+adQueueExchange, func(c *Channel) error {
+		return c.ExchangeDeclarePassive(adQueueExchange, "direct", false, true, false, false, nil)
+	})
 }
 
 // TestConnectionRecoveryAutoDeleteExchangeCascade verifies four cascade scenarios
@@ -2740,20 +2761,7 @@ func TestConnectionRecoveryAutoDeleteExchangeCascade(t *testing.T) {
 	defer verifyConn.Close()
 
 	for _, ck := range checks {
-		verifyCh, err := verifyConn.Channel()
-		if err != nil {
-			t.Fatalf("s3 verification channel failed: %v", err)
-		}
-		err = ck.fn(verifyCh)
-		verifyCh.Close()
-		if err == nil {
-			t.Fatalf("s3: expected %s to be absent after recovery (cascade-forgotten), but it exists", ck.name)
-		}
-		amqpErr, ok := err.(*Error)
-		if !ok || amqpErr.Code != NotFound {
-			t.Fatalf("s3: expected NotFound (404) for absent %s, got: %v", ck.name, err)
-		}
-		t.Logf("s3: confirmed %s was NOT re-declared during recovery", ck.name)
+		waitForEntityAbsent(t, verifyConn, "s3 "+ck.name, ck.fn)
 	}
 
 	// -----------------------------------------------------------------------
@@ -3474,4 +3482,862 @@ func TestChannelRecoveryTxAbortsPendingTransaction(t *testing.T) {
 	if n := queueDepth(); n != 2 {
 		t.Fatalf("expected 2 messages after the retried commit, got %d", n)
 	}
+}
+
+// redeclareQueueConflicting replaces queue out of band with a different
+// x-max-length, so that its recovery-time redeclare fails with PRECONDITION_FAILED.
+func redeclareQueueConflicting(t *testing.T, queue string) {
+	t.Helper()
+	adminConn, err := DialConfig(amqpURL, Config{Locale: defaultLocale})
+	if err != nil {
+		t.Fatalf("admin DialConfig failed: %v", err)
+	}
+	defer adminConn.Close()
+	adminCh, err := adminConn.Channel()
+	if err != nil {
+		t.Fatalf("admin Channel failed: %v", err)
+	}
+	if _, err := adminCh.QueueDelete(queue, false, false, false); err != nil {
+		t.Fatalf("admin QueueDelete failed: %v", err)
+	}
+	if _, err := adminCh.QueueDeclare(queue, true, false, false, false, Table{"x-max-length": int32(99)}); err != nil {
+		t.Fatalf("admin QueueDeclare failed: %v", err)
+	}
+}
+
+func deleteQueueOutOfBand(t *testing.T, queue string) {
+	adminConn, err := DialConfig(amqpURL, Config{Locale: defaultLocale})
+	if err != nil {
+		t.Logf("cleanup: admin DialConfig failed: %v", err)
+		return
+	}
+	defer adminConn.Close()
+	adminCh, err := adminConn.Channel()
+	if err != nil {
+		t.Logf("cleanup: admin Channel failed: %v", err)
+		return
+	}
+	if _, err := adminCh.QueueDelete(queue, false, false, false); err != nil {
+		t.Logf("cleanup: QueueDelete %s failed: %v", queue, err)
+	}
+}
+
+// TestConnectionRecoveryCloseFromTopologyEntityError tests that Connection.Close()
+// called from OnTopologyEntityError returns, aborts recovery, and leaves the
+// connection closed.
+func TestConnectionRecoveryCloseFromTopologyEntityError(t *testing.T) {
+	connectionName := "test-connection-recovery-close-from-callback"
+	queueName := "test_close_from_callback_q"
+	defer deleteQueueOutOfBand(t, queueName)
+
+	properties := NewConnectionProperties()
+	properties.SetClientConnectionName(connectionName)
+	closeReturned := make(chan error, 1)
+	conn, err := DialConfig(amqpURL, Config{
+		Locale:     defaultLocale,
+		Properties: properties,
+		Recovery: &Recovery{
+			ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 3, RetryInterval: 200 * time.Millisecond},
+			OnTopologyEntityError: func(c *Connection, _ TopologyRecoveryEntity) bool {
+				select {
+				case closeReturned <- c.Close():
+				default:
+				}
+				return false
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("DialConfig failed: %v", err)
+	}
+	defer conn.Close()
+
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel failed: %v", err)
+	}
+	if _, err := ch.QueueDeclare(queueName, true, false, false, false, Table{"x-max-length": int32(10)}); err != nil {
+		t.Fatalf("QueueDeclare failed: %v", err)
+	}
+	redeclareQueueConflicting(t, queueName)
+
+	states := make(chan *StateChanged, 16)
+	conn.NotifyStateChange(states)
+
+	dropConnection(t, connectionName)
+
+	select {
+	case err := <-closeReturned:
+		t.Logf("Close() inside OnTopologyEntityError returned: %v", err)
+	case <-time.After(30 * time.Second):
+		t.Fatalf("Close() inside OnTopologyEntityError did not return")
+	}
+
+	deadline := time.After(10 * time.Second)
+	for {
+		select {
+		case sc := <-states:
+			if sc.To == StateOpen {
+				t.Fatalf("connection recovered after Close() was called: %s", sc)
+			}
+			if sc.To != StateClosed {
+				continue
+			}
+			if !conn.IsClosed() {
+				t.Fatalf("connection reached StateClosed but IsClosed() is false")
+			}
+			if err := conn.Close(); err != ErrClosed {
+				t.Fatalf("expected ErrClosed from Close() on a closed connection, got %v", err)
+			}
+			return
+		case <-deadline:
+			t.Fatalf("connection did not reach StateClosed, state=%s", conn.lifeCycle.State())
+		}
+	}
+}
+
+type notifyingChannelRecovery struct {
+	DefaultConnectionRecovery
+	channelDone chan struct{}
+}
+
+func (r *notifyingChannelRecovery) OnChannelClose(ch *Channel, err *Error) {
+	r.DefaultConnectionRecovery.OnChannelClose(ch, err)
+	r.channelDone <- struct{}{}
+}
+
+// TestChannelRecoveryConnectionCloseFromTopologyEntityError tests that
+// Connection.Close() called from OnTopologyEntityError during a channel-level
+// recovery leaves the channel closed, even when the callback returns true.
+func TestChannelRecoveryConnectionCloseFromTopologyEntityError(t *testing.T) {
+	queueName := "test_channel_recovery_connection_close_from_callback_q"
+	defer deleteQueueOutOfBand(t, queueName)
+
+	closeReturned := make(chan error, 1)
+	connRecovery := &notifyingChannelRecovery{channelDone: make(chan struct{}, 1)}
+	conn, err := DialConfig(amqpURL, Config{
+		Locale: defaultLocale,
+		Recovery: &Recovery{
+			ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 3, RetryInterval: 200 * time.Millisecond},
+			ConnectionRecovery: connRecovery,
+			OnTopologyEntityError: func(c *Connection, _ TopologyRecoveryEntity) bool {
+				select {
+				case closeReturned <- c.Close():
+				default:
+				}
+				return true
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("DialConfig failed: %v", err)
+	}
+	defer conn.Close()
+
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel failed: %v", err)
+	}
+	if _, err := ch.QueueDeclare(queueName, true, false, false, false, Table{"x-max-length": int32(10)}); err != nil {
+		t.Fatalf("QueueDeclare failed: %v", err)
+	}
+	redeclareQueueConflicting(t, queueName)
+
+	states := make(chan *StateChanged, 16)
+	ch.NotifyStateChange(states)
+
+	// A NOT_FOUND soft error starts channel-level recovery.
+	if _, err := ch.QueueDeclarePassive("test_channel_recovery_missing_q", false, false, false, false, nil); err == nil {
+		t.Fatalf("expected QueueDeclarePassive on a missing queue to fail")
+	}
+
+	select {
+	case <-connRecovery.channelDone:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("channel recovery did not finish")
+	}
+	select {
+	case err := <-closeReturned:
+		t.Logf("Close() inside OnTopologyEntityError returned: %v", err)
+	default:
+		t.Fatalf("OnTopologyEntityError was not called")
+	}
+
+	closed := false
+drain:
+	for {
+		select {
+		case sc, ok := <-states:
+			if !ok {
+				break drain
+			}
+			if closed && sc.To == StateReconnecting {
+				t.Fatalf("channel moved to StateReconnecting after StateClosed")
+			}
+			if sc.To == StateClosed {
+				closed = true
+			}
+		case <-time.After(time.Second):
+			break drain
+		}
+	}
+	if s := ch.lifeCycle.State(); s != StateClosed {
+		t.Fatalf("expected channel in StateClosed, got %s", s)
+	}
+}
+
+// TestConnectionRecoveryChannelCloseFromTopologyEntityError tests that
+// Channel.Close() called from OnTopologyEntityError on the failing channel closes
+// its consumer and NotifyClose listeners, and recovery completes.
+func TestConnectionRecoveryChannelCloseFromTopologyEntityError(t *testing.T) {
+	connectionName := "test-connection-recovery-channel-close-from-callback"
+	queueName := "test_channel_close_from_callback_q"
+	defer deleteQueueOutOfBand(t, queueName)
+
+	properties := NewConnectionProperties()
+	properties.SetClientConnectionName(connectionName)
+	var chRef atomic.Pointer[Channel]
+	chCloseErrs := make(chan error, 16)
+	conn, err := DialConfig(amqpURL, Config{
+		Locale:     defaultLocale,
+		Properties: properties,
+		Recovery: &Recovery{
+			ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 3, RetryInterval: 200 * time.Millisecond},
+			OnTopologyEntityError: func(_ *Connection, _ TopologyRecoveryEntity) bool {
+				select {
+				case chCloseErrs <- chRef.Load().Close():
+				default:
+				}
+				return true
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("DialConfig failed: %v", err)
+	}
+	defer conn.Close()
+
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel failed: %v", err)
+	}
+	chRef.Store(ch)
+	if _, err := ch.QueueDeclare(queueName, true, false, false, false, Table{"x-max-length": int32(10)}); err != nil {
+		t.Fatalf("QueueDeclare failed: %v", err)
+	}
+	redeclareQueueConflicting(t, queueName)
+	msgs, err := ch.Consume(queueName, "channel-close-from-callback-consumer", true, false, false, false, nil)
+	if err != nil {
+		t.Fatalf("Consume failed: %v", err)
+	}
+	chClosed := ch.NotifyClose(make(chan *Error, 1))
+	states := make(chan *StateChanged, 16)
+	conn.NotifyStateChange(states)
+
+	dropConnection(t, connectionName)
+
+	deadline := time.After(30 * time.Second)
+waitOpen:
+	for {
+		select {
+		case sc := <-states:
+			if sc.To == StateOpen {
+				break waitOpen
+			}
+		case <-deadline:
+			t.Fatalf("connection did not reach StateOpen")
+		}
+	}
+
+	select {
+	case err := <-chCloseErrs:
+		t.Logf("Channel.Close() inside OnTopologyEntityError returned: %v", err)
+	default:
+		t.Fatalf("OnTopologyEntityError was not called")
+	}
+	if !ch.IsClosed() {
+		t.Fatalf("channel is not closed after Close() in OnTopologyEntityError")
+	}
+
+	select {
+	case _, ok := <-msgs:
+		if ok {
+			t.Fatalf("unexpected delivery on a closed channel")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("consumer delivery channel not closed")
+	}
+	// The listener may hold the CONNECTION_FORCED error from the drop first.
+	listenerDeadline := time.After(3 * time.Second)
+	for {
+		select {
+		case _, ok := <-chClosed:
+			if !ok {
+				return
+			}
+		case <-listenerDeadline:
+			t.Fatalf("channel NotifyClose listener not closed")
+		}
+	}
+}
+
+// TestConnectionRecoveryChannelCloseFromTopologyEntityErrorSkipsRemaining tests
+// that after OnTopologyEntityError closes the channel, the channel's remaining
+// consumers do not invoke the callback again.
+func TestConnectionRecoveryChannelCloseFromTopologyEntityErrorSkipsRemaining(t *testing.T) {
+	connectionName := "test-connection-recovery-channel-close-skips-remaining"
+	queueName := "test_channel_close_skips_remaining_q"
+	defer deleteQueueOutOfBand(t, queueName)
+
+	adminConn, err := DialConfig(amqpURL, Config{Locale: defaultLocale})
+	if err != nil {
+		t.Fatalf("admin DialConfig failed: %v", err)
+	}
+	defer adminConn.Close()
+	adminCh, err := adminConn.Channel()
+	if err != nil {
+		t.Fatalf("admin Channel failed: %v", err)
+	}
+	// Declared out of band so that recovery does not redeclare it.
+	if _, err := adminCh.QueueDeclare(queueName, true, false, false, false, nil); err != nil {
+		t.Fatalf("admin QueueDeclare failed: %v", err)
+	}
+
+	properties := NewConnectionProperties()
+	properties.SetClientConnectionName(connectionName)
+	var chRef atomic.Pointer[Channel]
+	var calls atomic.Int32
+	conn, err := DialConfig(amqpURL, Config{
+		Locale:     defaultLocale,
+		Properties: properties,
+		Recovery: &Recovery{
+			ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 3, RetryInterval: 2 * time.Second},
+			OnTopologyEntityError: func(_ *Connection, e TopologyRecoveryEntity) bool {
+				calls.Add(1)
+				t.Logf("OnTopologyEntityError: %v", e)
+				_ = chRef.Load().Close()
+				return true
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("DialConfig failed: %v", err)
+	}
+	defer conn.Close()
+
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel failed: %v", err)
+	}
+	chRef.Store(ch)
+	for _, tag := range []string{"skips-remaining-a", "skips-remaining-b"} {
+		if _, err := ch.Consume(queueName, tag, true, false, false, false, nil); err != nil {
+			t.Fatalf("Consume %s failed: %v", tag, err)
+		}
+	}
+	states := make(chan *StateChanged, 16)
+	conn.NotifyStateChange(states)
+
+	dropConnection(t, connectionName)
+	// Recovery waits RetryInterval before redialing, so basic.consume then fails with NOT_FOUND.
+	if _, err := adminCh.QueueDelete(queueName, false, false, false); err != nil {
+		t.Fatalf("admin QueueDelete failed: %v", err)
+	}
+
+	deadline := time.After(30 * time.Second)
+	for {
+		select {
+		case sc := <-states:
+			if sc.To != StateOpen {
+				continue
+			}
+			if n := calls.Load(); n != 1 {
+				t.Fatalf("expected OnTopologyEntityError to be called once, got %d", n)
+			}
+			if n := len(sc.SkippedTopologyEntities); n != 1 {
+				t.Fatalf("expected 1 skipped entity, got %d: %v", n, sc.SkippedTopologyEntities)
+			}
+			return
+		case <-deadline:
+			t.Fatalf("connection did not reach StateOpen")
+		}
+	}
+}
+
+// TestConnectionRecoveryStaleDeliveryTagAck covers
+// https://github.com/rabbitmq/amqp091-go/issues/428: delivery tags restart at
+// 1 on the recovered broker session, so acknowledging a delivery received
+// before recovery must not acknowledge the new delivery that holds the same
+// broker tag.
+func TestConnectionRecoveryStaleDeliveryTagAck(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ack  func(d Delivery) error
+	}{
+		{"Ack", func(d Delivery) error { return d.Ack(false) }},
+		{"AckMultiple", func(d Delivery) error { return d.Ack(true) }},
+		{"NackMultiple", func(d Delivery) error { return d.Nack(true, false) }},
+		{"Reject", func(d Delivery) error { return d.Reject(false) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			connectionName := "test-connection-recovery-stale-tag-" + tc.name
+			queueName := "recovery_stale_tag_" + tc.name
+
+			admin := integrationConnection(t, connectionName+"-admin")
+			defer admin.Close()
+			adminCh, err := admin.Channel()
+			if err != nil {
+				t.Fatalf("admin channel: %v", err)
+			}
+			_, _ = adminCh.QueueDelete(queueName, false, false, false)
+			if _, err := adminCh.QueueDeclare(queueName, true, false, false, false, nil); err != nil {
+				t.Fatalf("QueueDeclare: %v", err)
+			}
+			defer func() { _, _ = adminCh.QueueDelete(queueName, false, false, false) }()
+			publish := func(body string) {
+				if err := adminCh.Publish("", queueName, false, false, Publishing{Body: []byte(body)}); err != nil {
+					t.Fatalf("publish %s: %v", body, err)
+				}
+			}
+
+			properties := NewConnectionProperties()
+			properties.SetClientConnectionName(connectionName)
+			conn, err := DialConfig(amqpURL, Config{
+				Recovery: &Recovery{
+					ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 5, RetryInterval: time.Second},
+				},
+				Locale:     defaultLocale,
+				Properties: properties,
+			})
+			if err != nil {
+				t.Fatalf("DialConfig: %v", err)
+			}
+			defer conn.Close()
+
+			ch, err := conn.Channel()
+			if err != nil {
+				t.Fatalf("Channel: %v", err)
+			}
+			deliveries, err := ch.Consume(queueName, "", false, false, false, false, nil)
+			if err != nil {
+				t.Fatalf("Consume: %v", err)
+			}
+			recv := func() Delivery {
+				t.Helper()
+				select {
+				case d := <-deliveries:
+					t.Logf("received %s tag=%d redelivered=%v", d.Body, d.DeliveryTag, d.Redelivered)
+					return d
+				case <-time.After(10 * time.Second):
+					t.Fatalf("timeout waiting for delivery")
+				}
+				return Delivery{}
+			}
+
+			publish("A")
+			publish("B")
+			publish("C")
+			a, b, staleC := recv(), recv(), recv()
+			if err := a.Ack(false); err != nil {
+				t.Fatalf("ack A: %v", err)
+			}
+			if err := b.Ack(false); err != nil {
+				t.Fatalf("ack B: %v", err)
+			}
+			// The broker handles a channel's frames in order, so this reply
+			// guarantees the acks above are applied before the connection drops.
+			if _, err := ch.QueueDeclarePassive(queueName, true, false, false, false, nil); err != nil {
+				t.Fatalf("QueueDeclarePassive: %v", err)
+			}
+
+			stateChanged := make(chan *StateChanged, 10)
+			conn.NotifyStateChange(stateChanged)
+			chanStateChanged := make(chan *StateChanged, 10)
+			ch.NotifyStateChange(chanStateChanged)
+			dropConnection(t, connectionName)
+			waitForConnectionOpen(t, stateChanged)
+			waitForChannelOpen(t, chanStateChanged)
+
+			redeliveredC := recv()
+			publish("D")
+			publish("E")
+			d, e := recv(), recv()
+			if string(redeliveredC.Body) != "C" || string(d.Body) != "D" || string(e.Body) != "E" {
+				t.Fatalf("unexpected post-recovery deliveries: %s %s %s", redeliveredC.Body, d.Body, e.Body)
+			}
+			if e.DeliveryTag <= staleC.DeliveryTag {
+				t.Fatalf("post-recovery tag %d is not above pre-recovery tag %d", e.DeliveryTag, staleC.DeliveryTag)
+			}
+
+			if err := tc.ack(staleC); err != nil {
+				t.Fatalf("stale acknowledgement: %v", err)
+			}
+
+			// Closing the channel requeues everything still unacknowledged.
+			if err := ch.Close(); err != nil {
+				t.Fatalf("channel close: %v", err)
+			}
+			var remaining []string
+			deadline := time.Now().Add(5 * time.Second)
+			for len(remaining) < 3 && time.Now().Before(deadline) {
+				m, ok, err := adminCh.Get(queueName, true)
+				if err != nil {
+					t.Fatalf("Get: %v", err)
+				}
+				if !ok {
+					time.Sleep(100 * time.Millisecond)
+					continue
+				}
+				remaining = append(remaining, string(m.Body))
+			}
+			sort.Strings(remaining)
+			if got := strings.Join(remaining, ","); got != "C,D,E" {
+				t.Fatalf("messages left in queue = [%s], want [C,D,E]: the stale acknowledgement reached a post-recovery delivery", got)
+			}
+		})
+	}
+}
+
+// TestConnectionRecoveryNoWaitRedeclareRejected verifies that when the
+// recovery-time redeclare of an entity originally declared with noWait is
+// rejected, it is reported through OnTopologyEntityError, which requires the
+// replay to wait for the reply.
+func TestConnectionRecoveryNoWaitRedeclareRejected(t *testing.T) {
+	const consumerQueue = "test_nowait_rejected_consumer_q"
+
+	// Each setup declares an entity with noWait on ch and makes its replay
+	// fail, using admin for everything that must not be recorded. The passive
+	// declares wait until the broker has processed the noWait method.
+	cases := []struct {
+		name       string
+		entityType TopologyRecoveryEntityType
+		setup      func(t *testing.T, ch, admin *Channel) (cleanup func())
+	}{
+		{
+			name:       "queue",
+			entityType: TopologyEntityQueue,
+			setup: func(t *testing.T, ch, admin *Channel) func() {
+				q := "test_nowait_rejected_q"
+				_, _ = admin.QueueDelete(q, false, false, false)
+				if _, err := ch.QueueDeclare(q, true, false, false, true, Table{"x-max-length": int32(10)}); err != nil {
+					t.Fatalf("QueueDeclare failed: %v", err)
+				}
+				if _, err := ch.QueueDeclarePassive(q, true, false, false, false, nil); err != nil {
+					t.Fatalf("QueueDeclarePassive failed: %v", err)
+				}
+				if _, err := admin.QueueDelete(q, false, false, false); err != nil {
+					t.Fatalf("admin QueueDelete failed: %v", err)
+				}
+				if _, err := admin.QueueDeclare(q, true, false, false, false, Table{"x-max-length": int32(99)}); err != nil {
+					t.Fatalf("admin QueueDeclare (conflicting) failed: %v", err)
+				}
+				return func() { _, _ = admin.QueueDelete(q, false, false, false) }
+			},
+		},
+		{
+			name:       "exchange",
+			entityType: TopologyEntityExchange,
+			setup: func(t *testing.T, ch, admin *Channel) func() {
+				ex := "test_nowait_rejected_ex"
+				_ = admin.ExchangeDelete(ex, false, false)
+				if err := ch.ExchangeDeclare(ex, "direct", true, false, false, true, nil); err != nil {
+					t.Fatalf("ExchangeDeclare failed: %v", err)
+				}
+				if err := ch.ExchangeDeclarePassive(ex, "direct", true, false, false, false, nil); err != nil {
+					t.Fatalf("ExchangeDeclarePassive failed: %v", err)
+				}
+				if err := admin.ExchangeDelete(ex, false, false); err != nil {
+					t.Fatalf("admin ExchangeDelete failed: %v", err)
+				}
+				if err := admin.ExchangeDeclare(ex, "fanout", true, false, false, false, nil); err != nil {
+					t.Fatalf("admin ExchangeDeclare (conflicting) failed: %v", err)
+				}
+				return func() { _ = admin.ExchangeDelete(ex, false, false) }
+			},
+		},
+		{
+			name:       "queue binding",
+			entityType: TopologyEntityQueueBinding,
+			setup: func(t *testing.T, ch, admin *Channel) func() {
+				ex := "test_nowait_rejected_qb_ex"
+				q := "test_nowait_rejected_qb_q"
+				_ = admin.ExchangeDelete(ex, false, false)
+				_, _ = admin.QueueDelete(q, false, false, false)
+				if err := admin.ExchangeDeclare(ex, "direct", true, false, false, false, nil); err != nil {
+					t.Fatalf("admin ExchangeDeclare failed: %v", err)
+				}
+				if _, err := admin.QueueDeclare(q, true, false, false, false, nil); err != nil {
+					t.Fatalf("admin QueueDeclare failed: %v", err)
+				}
+				if err := ch.QueueBind(q, "k", ex, true, nil); err != nil {
+					t.Fatalf("QueueBind failed: %v", err)
+				}
+				if _, err := ch.QueueDeclarePassive(q, true, false, false, false, nil); err != nil {
+					t.Fatalf("QueueDeclarePassive failed: %v", err)
+				}
+				if err := admin.ExchangeDelete(ex, false, false); err != nil {
+					t.Fatalf("admin ExchangeDelete failed: %v", err)
+				}
+				return func() { _, _ = admin.QueueDelete(q, false, false, false) }
+			},
+		},
+		{
+			name:       "exchange binding",
+			entityType: TopologyEntityExchangeBinding,
+			setup: func(t *testing.T, ch, admin *Channel) func() {
+				src := "test_nowait_rejected_eb_src"
+				dst := "test_nowait_rejected_eb_dst"
+				for _, ex := range []string{src, dst} {
+					_ = admin.ExchangeDelete(ex, false, false)
+					if err := admin.ExchangeDeclare(ex, "direct", true, false, false, false, nil); err != nil {
+						t.Fatalf("admin ExchangeDeclare failed: %v", err)
+					}
+				}
+				if err := ch.ExchangeBind(dst, "k", src, true, nil); err != nil {
+					t.Fatalf("ExchangeBind failed: %v", err)
+				}
+				if err := ch.ExchangeDeclarePassive(dst, "direct", true, false, false, false, nil); err != nil {
+					t.Fatalf("ExchangeDeclarePassive failed: %v", err)
+				}
+				if err := admin.ExchangeDelete(src, false, false); err != nil {
+					t.Fatalf("admin ExchangeDelete failed: %v", err)
+				}
+				return func() { _ = admin.ExchangeDelete(dst, false, false) }
+			},
+		},
+		{
+			// The queue is deleted after the connection is dropped (below): while
+			// the consumer is live the broker would cancel it and the client
+			// would forget it.
+			name:       "consumer",
+			entityType: TopologyEntityConsumer,
+			setup: func(t *testing.T, ch, admin *Channel) func() {
+				_, _ = admin.QueueDelete(consumerQueue, false, false, false)
+				if _, err := admin.QueueDeclare(consumerQueue, true, false, false, false, nil); err != nil {
+					t.Fatalf("admin QueueDeclare failed: %v", err)
+				}
+				if _, err := ch.Consume(consumerQueue, "test-nowait-rejected-consumer", true, false, false, true, nil); err != nil {
+					t.Fatalf("Consume failed: %v", err)
+				}
+				if _, err := ch.QueueDeclarePassive(consumerQueue, true, false, false, false, nil); err != nil {
+					t.Fatalf("QueueDeclarePassive failed: %v", err)
+				}
+				return func() { _, _ = admin.QueueDelete(consumerQueue, false, false, false) }
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			connectionName := "test-connection-recovery-nowait-rejected-" + strings.ReplaceAll(tc.name, " ", "-")
+			properties := NewConnectionProperties()
+			properties.SetClientConnectionName(connectionName)
+
+			// Hold the reconnect until the post-drop setup has reached the broker.
+			redial := make(chan struct{})
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(redial) }) }
+			var dials atomic.Int32
+			gatedDial := func(network, addr string) (net.Conn, error) {
+				if dials.Add(1) > 1 {
+					<-redial
+				}
+				return DefaultDial(defaultConnectionTimeout)(network, addr)
+			}
+			reported := make(chan TopologyRecoveryEntity, 100)
+			conn, err := DialConfig(amqpURL, Config{
+				Recovery: &Recovery{
+					ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 5, RetryInterval: 100 * time.Millisecond},
+					OnTopologyEntityError: func(_ *Connection, e TopologyRecoveryEntity) bool {
+						select {
+						case reported <- e:
+						default:
+						}
+						return true
+					},
+				},
+				Locale:     defaultLocale,
+				Properties: properties,
+				Dial:       gatedDial,
+			})
+			if err != nil {
+				t.Fatalf("DialConfig failed: %v", err)
+			}
+			defer conn.Close()
+			defer release()
+
+			ch, err := conn.Channel()
+			if err != nil {
+				t.Fatalf("Channel creation failed: %v", err)
+			}
+
+			adminConn, err := DialConfig(amqpURL, Config{Locale: defaultLocale})
+			if err != nil {
+				t.Fatalf("admin DialConfig failed: %v", err)
+			}
+			defer adminConn.Close()
+			adminCh, err := adminConn.Channel()
+			if err != nil {
+				t.Fatalf("admin Channel failed: %v", err)
+			}
+			defer tc.setup(t, ch, adminCh)()
+
+			stateChanged := make(chan *StateChanged, 10)
+			conn.NotifyStateChange(stateChanged)
+			dropConnection(t, connectionName)
+			if tc.entityType == TopologyEntityConsumer {
+				if _, err := adminCh.QueueDelete(consumerQueue, false, false, false); err != nil {
+					t.Fatalf("admin QueueDelete failed: %v", err)
+				}
+			}
+			release()
+			waitForConnectionOpen(t, stateChanged)
+
+			select {
+			case e := <-reported:
+				if e.EntityType != tc.entityType {
+					t.Fatalf("Expected OnTopologyEntityError for a %s, got %s %q: %v", tc.entityType, e.EntityType, e.EntityName, e.Err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("OnTopologyEntityError was not called for the rejected noWait %s", tc.entityType)
+			}
+
+			if ch.IsClosed() {
+				t.Fatalf("Channel is closed after recovery")
+			}
+			if err := ch.ExchangeDeclarePassive("amq.direct", "direct", true, false, false, false, nil); err != nil {
+				t.Fatalf("Channel is not usable after recovery: %v", err)
+			}
+		})
+	}
+}
+
+// TestConnectionRecoveryNoWaitServerNamedQueue verifies that a server-named
+// queue first declared with noWait is recovered, and that it and the ""
+// bindings of every channel stay recorded as "". Later recoveries and
+// QueueDelete("") rely on that record.
+func TestConnectionRecoveryNoWaitServerNamedQueue(t *testing.T) {
+	connectionName := "test-connection-recovery-nowait-server-named-queue"
+	properties := NewConnectionProperties()
+	properties.SetClientConnectionName(connectionName)
+
+	conn, err := DialConfig(amqpURL, Config{
+		Recovery: &Recovery{
+			ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 5, RetryInterval: 100 * time.Millisecond},
+		},
+		Locale:     defaultLocale,
+		Properties: properties,
+	})
+	if err != nil {
+		t.Fatalf("DialConfig failed: %v", err)
+	}
+	defer conn.Close()
+
+	ch1, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel creation failed: %v", err)
+	}
+	ch2, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel creation failed: %v", err)
+	}
+
+	routingKey1 := "test-nowait-server-named-key-1"
+	if _, err := ch1.QueueDeclare("", false, false, true, true, nil); err != nil {
+		t.Fatalf("QueueDeclare failed: %v", err)
+	}
+	if err := ch1.QueueBind("", routingKey1, "amq.direct", false, nil); err != nil {
+		t.Fatalf("QueueBind failed: %v", err)
+	}
+
+	// On ch2, "" refers to ch2's last declared queue.
+	queueName := "test_nowait_server_named_other_q"
+	_, _ = ch2.QueueDelete(queueName, false, false, false)
+	if _, err := ch2.QueueDeclare(queueName, true, false, false, false, nil); err != nil {
+		t.Fatalf("QueueDeclare failed: %v", err)
+	}
+	defer func() { _, _ = ch2.QueueDelete(queueName, false, false, false) }()
+	if err := ch2.QueueBind("", "test-nowait-server-named-key-2", "amq.direct", false, nil); err != nil {
+		t.Fatalf("QueueBind failed: %v", err)
+	}
+
+	stateChanged := make(chan *StateChanged, 10)
+	conn.NotifyStateChange(stateChanged)
+	dropConnection(t, connectionName)
+	waitForConnectionOpen(t, stateChanged)
+
+	topology1 := ch1.TopologyConfiguration(false)
+	if _, ok := topology1.Queues[""]; !ok || len(topology1.Queues) != 1 {
+		t.Fatalf("Expected the queue to stay recorded as \"\", got %v", topology1.Queues)
+	}
+	if len(topology1.Bindings) != 1 || topology1.Bindings[0].Queue != "" {
+		t.Fatalf("Expected the binding to stay recorded on queue \"\", got %v", topology1.Bindings)
+	}
+	topology2 := ch2.TopologyConfiguration(false)
+	if len(topology2.Bindings) != 1 || topology2.Bindings[0].Queue != "" {
+		t.Fatalf("Expected the binding on the second channel to stay recorded on queue \"\", got %v", topology2.Bindings)
+	}
+
+	if err := ch1.Confirm(false); err != nil {
+		t.Fatalf("Confirm failed: %v", err)
+	}
+	confirmation, err := ch1.PublishWithDeferredConfirm("amq.direct", routingKey1, false, false, Publishing{Body: []byte("x")})
+	if err != nil {
+		t.Fatalf("Publish failed: %v", err)
+	}
+	if !confirmation.Wait() {
+		t.Fatalf("Publish was not confirmed")
+	}
+	deliveries, err := ch1.Consume("", "", true, false, false, false, nil)
+	if err != nil {
+		t.Fatalf("Consume failed: %v", err)
+	}
+	select {
+	case <-deliveries:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("Expected the message to be routed to the server-named queue after recovery")
+	}
+}
+
+// TestConnectionRecoveryUsesUpdatedSecret rotates a user's password, hands the
+// new one to UpdateSecret and drops the connection: recovery has to log in
+// with the new password.
+func TestConnectionRecoveryUsesUpdatedSecret(t *testing.T) {
+	const user = "test-recovery-updated-secret"
+	ctl := func(args ...string) {
+		t.Helper()
+		if err := rabbitmqctl(t, args...); err != nil {
+			t.Fatalf("rabbitmqctl %v: %v", args, err)
+		}
+	}
+	uri, err := ParseURI(amqpURL)
+	if err != nil {
+		t.Fatalf("ParseURI failed: %v", err)
+	}
+	ctl("add_user", user, "old-secret")
+	t.Cleanup(func() { _ = rabbitmqctl(t, "delete_user", user) })
+	ctl("set_permissions", "-p", uri.Vhost, user, ".*", ".*", ".*")
+
+	conn, err := DialConfig(amqpURL, Config{
+		SASL: []Authentication{&PlainAuth{Username: user, Password: "old-secret"}},
+		Recovery: &Recovery{
+			ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 3, RetryInterval: 100 * time.Millisecond},
+		},
+		Vhost: uri.Vhost,
+	})
+	if err != nil {
+		t.Fatalf("DialConfig failed: %v", err)
+	}
+	defer conn.Close()
+
+	stateChanged := make(chan *StateChanged, 10)
+	conn.NotifyStateChange(stateChanged)
+
+	ctl("change_password", user, "new-secret")
+	if err := conn.UpdateSecret("new-secret", "rotated"); err != nil {
+		t.Fatalf("UpdateSecret failed: %v", err)
+	}
+	ctl("close_all_user_connections", user, "test")
+
+	waitForConnectionOpen(t, stateChanged)
 }

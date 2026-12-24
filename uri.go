@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var (
@@ -244,22 +245,32 @@ func (uri URI) String() string {
 		authority.Path = "/"
 	}
 
-	if uri.CertFile != "" || uri.KeyFile != "" || uri.CACertFile != "" || uri.ServerName != "" {
-		q := url.Values{}
-		if uri.CertFile != "" {
-			q.Set("certfile", uri.CertFile)
-		}
-		if uri.KeyFile != "" {
-			q.Set("keyfile", uri.KeyFile)
-		}
-		if uri.CACertFile != "" {
-			q.Set("cacertfile", uri.CACertFile)
-		}
-		if uri.ServerName != "" {
-			q.Set("server_name_indication", uri.ServerName)
-		}
-		authority.RawQuery = q.Encode()
+	q := url.Values{}
+	if uri.CertFile != "" {
+		q.Set("certfile", uri.CertFile)
 	}
+	if uri.KeyFile != "" {
+		q.Set("keyfile", uri.KeyFile)
+	}
+	if uri.CACertFile != "" {
+		q.Set("cacertfile", uri.CACertFile)
+	}
+	if uri.ServerName != "" {
+		q.Set("server_name_indication", uri.ServerName)
+	}
+	for _, mechanism := range uri.AuthMechanism {
+		q.Add("auth_mechanism", mechanism)
+	}
+	if uri.Heartbeat.hasValue {
+		q.Set("heartbeat", strconv.FormatInt(int64(uri.Heartbeat.value/time.Second), 10))
+	}
+	if uri.ConnectionTimeout != 0 {
+		q.Set("connection_timeout", strconv.Itoa(uri.ConnectionTimeout))
+	}
+	if uri.ChannelMax != 0 {
+		q.Set("channel_max", strconv.FormatUint(uint64(uri.ChannelMax), 10))
+	}
+	authority.RawQuery = q.Encode()
 
 	return authority.String()
 }

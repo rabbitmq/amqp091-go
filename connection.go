@@ -103,6 +103,8 @@ type Config struct {
 	// Properties is table of properties that the client advertises to the server.
 	// This is an optional setting - if the application does not set this,
 	// the underlying library will use a generic set of client properties.
+	// A "capabilities" Table is merged with the capabilities the library
+	// advertises, and the library's values take precedence.
 	Properties Table
 
 	// Connection locale that we expect to always be en_US
@@ -216,11 +218,12 @@ type Connection struct {
 	Config Config // The negotiated Config after connection.open
 
 	// originalSASL is a clone of the caller-provided Config.SASL candidates,
-	// captured once at initial Open, before openStart narrows Config.SASL
-	// down to the single chosen (and cloned) mechanism and before
-	// openComplete zeroes its credentials. Reconnect() restores Config.SASL
-	// from this instead of re-deriving credentials from the URL, so it
-	// honors whatever Authentication the caller actually configured.
+	// captured at initial Open, before openStart narrows Config.SASL down to
+	// the single chosen (and cloned) mechanism and before openComplete zeroes
+	// its credentials. UpdateSecret replaces the passwords. Reconnect()
+	// restores Config.SASL from this instead of re-deriving credentials from
+	// the URL, so it honors whatever Authentication the caller actually
+	// configured.
 	originalSASL []Authentication
 
 	url string // Connection URL stored for recovery
@@ -241,6 +244,10 @@ type Connection struct {
 	lifeCycle    *lifeCycle // The current state of the connection.
 
 	recoveryCancels []chan struct{} // listeners for connection recovery cancellation
+
+	// reconnectCancel is the recovery cancellation listener of the in-flight
+	// Reconnect(), or nil. Protected by m.
+	reconnectCancel chan struct{}
 }
 
 type readDeadliner interface {
@@ -473,15 +480,43 @@ UpdateSecret updates the secret used to authenticate this connection. It is used
 secrets have an expiration date and need to be renewed, like OAuth 2 tokens.
 
 It returns an error if the operation is not successful, or if the connection is closed.
+
+Once the server accepts the new secret, connection recovery uses it as the
+password of any PlainAuth or AMQPlainAuth, so it has to be valid for logging
+in. A custom Authentication is left unchanged and has to supply the new secret
+itself.
 */
 func (c *Connection) UpdateSecret(newSecret, reason string) error {
 	if c.IsClosed() {
 		return ErrClosed
 	}
-	return c.call(&connectionUpdateSecret{
+	if err := c.call(&connectionUpdateSecret{
 		NewSecret: newSecret,
 		Reason:    reason,
-	}, &connectionUpdateSecretOk{})
+	}, &connectionUpdateSecretOk{}); err != nil {
+		return err
+	}
+	c.updateOriginalSASL(newSecret)
+	return nil
+}
+
+// updateOriginalSASL replaces the password in the credentials that Reconnect()
+// restores. It swaps in a new slice so a Reconnect() already holding the old
+// one never sees it change.
+func (c *Connection) updateOriginalSASL(secret string) {
+	c.m.Lock()
+	defer c.m.Unlock()
+
+	auths := cloneAuthentications(c.originalSASL)
+	for _, auth := range auths {
+		switch a := auth.(type) {
+		case *PlainAuth:
+			a.Password = secret
+		case *AMQPlainAuth:
+			a.Password = secret
+		}
+	}
+	c.originalSASL = auths
 }
 
 /*
@@ -577,6 +612,18 @@ func (c *Connection) NotifyRecoveryCancel(receiver chan struct{}) chan struct{} 
 	return receiver
 }
 
+func (c *Connection) setReconnectCancelListener(listener chan struct{}) {
+	c.m.Lock()
+	defer c.m.Unlock()
+	c.reconnectCancel = listener
+}
+
+func (c *Connection) reconnectCancelListener() chan struct{} {
+	c.m.Lock()
+	defer c.m.Unlock()
+	return c.reconnectCancel
+}
+
 // closeRecovery stops any active connection recovery process by notifying
 // and closing all recovery cancellation listeners.
 func (c *Connection) closeRecovery() {
@@ -621,19 +668,21 @@ func (c *Connection) NotifyBlocked(receiver chan Blocking) chan Blocking {
 // was already closed. On success, the caller must defer the returned unlock
 // func to release c.reconnecting.
 func (c *Connection) beginClose() (unlock func(), err error) {
-	c.closeRecovery() // Stop any active recovery process
-
 	// Mark close-intent before racing for c.reconnecting below. If Reconnect()
 	// hasn't started yet (e.g. it hasn't reached c.reconnecting.Lock() and so
-	// closeRecovery() above found no cancel channel to close), it has no other
+	// closeRecovery() below finds no cancel channel to close), it has no other
 	// way to learn a close was requested. Reconnect() re-checks closeInit
 	// immediately after acquiring c.reconnecting, so setting this first
 	// guarantees it aborts instead of resurrecting the connection after this
-	// call has already returned ErrClosed to the caller.
+	// call has already returned ErrClosed to the caller. Setting it before
+	// closeRecovery() also means a listener registered after closeRecovery()
+	// always sees closeInit.
 	c.closeM.Lock()
 	initiated := !c.closeInit
 	c.closeInit = true
 	c.closeM.Unlock()
+
+	c.closeRecovery() // Stop any active recovery process
 
 	if !initiated {
 		return nil, ErrClosed
@@ -1166,6 +1215,19 @@ func (c *Connection) releaseChannel(ch *Channel) {
 	}
 }
 
+// teardownChannelIfCloseInit unregisters a channel the application closed and
+// closes its listeners, and reports whether the application closed it. Both
+// steps are no-ops for a channel that is already torn down. Recovery must not
+// reopen a channel for which it returns true.
+func (c *Connection) teardownChannelIfCloseInit(ch *Channel) bool {
+	if !ch.closeInit.Load() {
+		return false
+	}
+	c.releaseChannel(ch)
+	ch.cleanup(nil)
+	return true
+}
+
 // reregisterChannel re-adds a channel to the registry if it is missing, without
 // allocating a new id. Used by Channel.reopenIfClosed to restore a channel that
 // topology recovery kept around (see closeChannel) after a broker soft error.
@@ -1343,12 +1405,23 @@ func (c *Connection) openTune(config Config, auth Authentication) error {
 		config.Properties = cloneMap(config.Properties)
 	}
 
-	config.Properties["capabilities"] = Table{
-		serverCapabilityConnectionBlocked:    true,
-		serverCapabilityConsumerCancelNotify: true,
-		serverCapabilityBasicNack:            true,
-		serverCapabilityPublisherConfirms:    true,
+	capabilities := Table{}
+	if requested, ok := config.Properties["capabilities"].(Table); ok {
+		for name, value := range requested {
+			capabilities[name] = value
+		}
 	}
+	for name, value := range (Table{
+		serverCapabilityConnectionBlocked:          true,
+		serverCapabilityConsumerCancelNotify:       true,
+		serverCapabilityBasicNack:                  true,
+		serverCapabilityPublisherConfirms:          true,
+		serverCapabilityAuthenticationFailureClose: true,
+		serverCapabilityExchangeExchangeBindings:   true,
+	}) {
+		capabilities[name] = value
+	}
+	config.Properties["capabilities"] = capabilities
 
 	ok := &connectionStartOk{
 		ClientProperties: config.Properties,
@@ -1685,6 +1758,10 @@ func (c *Connection) Reconnect() (err error) {
 		return nil
 	}
 
+	if !c.lifeCycle.setStateReconnecting() {
+		return ErrClosed
+	}
+
 	// resetState() below flips c.closed to false mid-attempt so open() and
 	// channel recovery can send frames on the new connection. If this attempt
 	// then fails or is aborted, leaving c.closed false would let a
@@ -1701,9 +1778,9 @@ func (c *Connection) Reconnect() (err error) {
 		}
 	}()
 
-	c.lifeCycle.SetState(StateReconnecting, nil)
-
 	cancelCh := c.NotifyRecoveryCancel(make(chan struct{}))
+	c.setReconnectCancelListener(cancelCh)
+	defer c.setReconnectCancelListener(nil)
 
 	for i := 0; i < c.MaxRetryCount(); i++ {
 		Logger.Printf("Connection recovery attempt %d of %d", i+1, c.MaxRetryCount())
@@ -1738,14 +1815,18 @@ func (c *Connection) Reconnect() (err error) {
 		// Only fall back to deriving credentials from the URL if none was
 		// ever configured, matching setSASL's own "if not already set"
 		// contract.
-		if len(c.originalSASL) > 0 {
+		c.m.Lock()
+		originalSASL := c.originalSASL
+		c.m.Unlock()
+
+		if len(originalSASL) > 0 {
 			// Clone again rather than aliasing c.originalSASL directly:
 			// Config.SASL is a public field, so external code (or a future
 			// change here) could read/mutate conn.Config.SASL in place. If
 			// that slice were originalSASL itself, such a mutation would
 			// permanently corrupt the retained original and break every
 			// later reconnect, not just this attempt.
-			c.Config.SASL = cloneAuthentications(c.originalSASL)
+			c.Config.SASL = cloneAuthentications(originalSASL)
 		} else {
 			c.Config.SASL = nil
 			if err = c.Config.setSASL(uri); err != nil {
@@ -1788,7 +1869,7 @@ func (c *Connection) Reconnect() (err error) {
 		// is set), leaving us to tear down the connection we just built for
 		// nothing: the open() handshake wasted, and the reader goroutine we just
 		// started immediately killed by closing the socket out from under it.
-		if c.closeInit {
+		if c.closeInit || c.lifeCycle.isClosing() {
 			c.m.Unlock()
 			c.closeM.Unlock()
 			c.destructorM.Unlock()
@@ -1823,18 +1904,35 @@ func (c *Connection) Reconnect() (err error) {
 		c.m.Unlock()
 
 		// Phase 1: Reconnect and open all channel sessions, apply QoS and confirm or transaction mode
+		reopened := make([]*Channel, 0, len(channels))
 		for _, ch := range channels {
-			if err = ch.reconnectChannel(); err != nil {
+			if _, err = ch.reconnectChannel(); err != nil {
+				// A channel closed by the application during recovery is
+				// dropped rather than failing the whole attempt.
+				if !c.closeRequested() && c.teardownChannelIfCloseInit(ch) {
+					Logger.Printf("Connection recovery skipped channel %d: closed by the application", ch.id)
+					err = nil
+					continue
+				}
+				// A channel whose own recovery gave up while this snapshot was
+				// taken is already torn down, and can't be reopened.
+				if !c.closeRequested() && ch.lifeCycle.isClosing() {
+					Logger.Printf("Connection recovery skipped channel %d: already closed", ch.id)
+					c.releaseChannel(ch)
+					err = nil
+					continue
+				}
 				Logger.Printf("Connection recovery failed to reconnect channel %d: %v", ch.id, err)
 				conn.Close()
 				break
 			}
+			reopened = append(reopened, ch)
 		}
 
 		var skippedTopologyEntities []TopologyRecoveryEntity
 		if err == nil && c.IsTopologyRecoveryEnabled() {
-			// Phase 2: Recover topology across all channels via the configured implementation
-			skippedTopologyEntities, err = c.Config.Recovery.TopologyRecovery.RecoverTopology(c, channels)
+			// Phase 2: Recover topology across all reopened channels via the configured implementation.
+			skippedTopologyEntities, err = c.Config.Recovery.TopologyRecovery.RecoverTopology(c, reopened)
 			if err != nil {
 				Logger.Printf("Connection recovery failed to recover topology: %v", err)
 				conn.Close()
@@ -1851,6 +1949,9 @@ func (c *Connection) Reconnect() (err error) {
 		} else {
 			Logger.Printf("Connection recovery successful")
 		}
+		for _, ch := range reopened {
+			ch.setRecovered(skippedEntitiesOnChannel(skippedTopologyEntities, ch.id), true)
+		}
 		c.lifeCycle.setStateOpen(skippedTopologyEntities)
 		return nil
 	}
@@ -1861,6 +1962,16 @@ func (c *Connection) Reconnect() (err error) {
 	}
 
 	return err
+}
+
+func skippedEntitiesOnChannel(entities []TopologyRecoveryEntity, channelID uint16) []TopologyRecoveryEntity {
+	var onChannel []TopologyRecoveryEntity
+	for _, e := range entities {
+		if e.ChannelID == channelID {
+			onChannel = append(onChannel, e)
+		}
+	}
+	return onChannel
 }
 
 // resetState clears the shutdown flag and re-initializes the internal channels
@@ -1881,15 +1992,17 @@ func (c *Connection) resetState() {
 	c.rpc = make(chan message)
 }
 
+// closeRequested reports whether Close or CloseDeadline has started closing
+// the connection.
+func (c *Connection) closeRequested() bool {
+	c.closeM.Lock()
+	defer c.closeM.Unlock()
+	return c.closeInit
+}
+
 // IsRecoveryEnabled checks if the recovery is enabled.
 func (c *Connection) IsRecoveryEnabled() bool {
-	if c == nil {
-		return false
-	}
-	c.closeM.Lock()
-	closedOrClosing := c.closeInit
-	c.closeM.Unlock()
-	if closedOrClosing {
+	if c == nil || c.closeRequested() {
 		return false
 	}
 	return c.Config.Recovery != nil &&
@@ -2441,6 +2554,10 @@ func filterTransientTopology(
 // pipeline (buffer goroutine + outer chan Delivery) that was wired up before the
 // connection dropped. This means the application's delivery channel remains valid
 // across reconnects without any intervention from the caller.
+//
+// Every entity is replayed with noWait=false: without a reply, a rejected
+// redeclare is never reported to OnTopologyEntityError and the broker's
+// asynchronous channel close restarts recovery in a loop.
 func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyRecoveryEntity, error) {
 	if !c.IsTopologyRecoveryEnabled() {
 		return nil, nil
@@ -2497,13 +2614,43 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 
 	var skipped []TopologyRecoveryEntity
 	cb := c.Config.Recovery.OnTopologyEntityError
+	cancelCh := c.reconnectCancelListener()
 
 	// skipOrAbort calls cb with the connection and entity error. If cb returns true
 	// (or is nil, matching DefaultOnTopologyEntityError behaviour) the entity is
 	// appended to skipped and the caller continues the loop. If cb returns false
 	// the entity error is returned as a fatal error, aborting topology recovery.
+	//
+	// cb runs on its own goroutine because Close() waits for a connection-level
+	// recovery to release c.reconnecting. A Close() from cb, or one that cb
+	// blocks, cancels the wait via cancelCh instead of deadlocking, and recovery
+	// aborts. cancelCh is nil for a channel-level recovery, which Close() does
+	// not wait for.
 	skipOrAbort := func(e TopologyRecoveryEntity) (skip bool, fatal error) {
-		if cb == nil || cb(c, e) {
+		// The application closed the channel, for example from cb for an earlier
+		// entity, so the error is not a recovery failure.
+		if ch, ok := channelMap[e.ChannelID]; ok && ch.closeInit.Load() {
+			return true, nil
+		}
+		if cb == nil {
+			skipped = append(skipped, e)
+			return true, nil
+		}
+		if c.closeRequested() {
+			return false, ErrClosed
+		}
+		res := make(chan bool, 1)
+		go func() { res <- cb(c, e) }()
+		select {
+		case skip = <-res:
+		case <-cancelCh:
+			return false, ErrClosed
+		}
+		// cb may have closed the connection and still returned true.
+		if c.closeRequested() {
+			return false, ErrClosed
+		}
+		if skip {
 			skipped = append(skipped, e)
 			return true, nil
 		}
@@ -2521,7 +2668,9 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 				Logger.Printf("skipping recovery of exchange %s on channel %d: changed by the application during recovery", ec.Name, chID)
 				continue
 			}
-			if err := ch.exchangeDeclare(ec); err != nil {
+			replay := ec
+			replay.NoWait = false
+			if err := ch.exchangeDeclare(replay); err != nil {
 				Logger.Printf("failed to recover exchange %s on channel %d: %v", ec.Name, chID, err)
 				e := TopologyRecoveryEntity{EntityType: TopologyEntityExchange, EntityName: ec.Name, ChannelID: chID, Err: err}
 				if cont, fatal := skipOrAbort(e); !cont {
@@ -2562,7 +2711,9 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 				continue
 			}
 
-			q, err := ch.queueDeclare(qc)
+			replay := qc
+			replay.NoWait = false
+			q, err := ch.queueDeclare(replay)
 			if err != nil {
 				Logger.Printf("failed to recover queue %s on channel %d: %v", qc.ActualName, chID, err)
 				e := TopologyRecoveryEntity{EntityType: TopologyEntityQueue, EntityName: qc.ActualName, ChannelID: chID, Err: err}
@@ -2570,6 +2721,12 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 					return skipped, fatal
 				}
 				ch.reopenIfClosed()
+				continue
+			}
+
+			// A server-named queue first declared with noWait is recorded as "",
+			// the name bindings and consumers use for it, so keep that record.
+			if qc.DeclaredName == "" && qc.ActualName == "" {
 				continue
 			}
 
@@ -2643,7 +2800,9 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 				Logger.Printf("skipping recovery of binding of queue %s to exchange %s on channel %d: changed by the application during recovery", b.Queue, b.Exchange, chID)
 				continue
 			}
-			if err := ch.queueBind(b); err != nil {
+			replay := b
+			replay.NoWait = false
+			if err := ch.queueBind(replay); err != nil {
 				Logger.Printf("failed to recover binding of queue %s to exchange %s on channel %d: %v", b.Queue, b.Exchange, chID, err)
 				e := TopologyRecoveryEntity{EntityType: TopologyEntityQueueBinding, EntityName: b.Queue, SecondaryName: b.Exchange, RoutingKey: b.Key, ChannelID: chID, Err: err}
 				if cont, fatal := skipOrAbort(e); !cont {
@@ -2665,7 +2824,9 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 				Logger.Printf("skipping recovery of exchange binding from %s to %s on channel %d: changed by the application during recovery", eb.Source, eb.Destination, chID)
 				continue
 			}
-			if err := ch.exchangeBind(eb); err != nil {
+			replay := eb
+			replay.NoWait = false
+			if err := ch.exchangeBind(replay); err != nil {
 				Logger.Printf("failed to recover exchange binding from %s to %s on channel %d: %v", eb.Source, eb.Destination, chID, err)
 				e := TopologyRecoveryEntity{EntityType: TopologyEntityExchangeBinding, EntityName: eb.Source, SecondaryName: eb.Destination, RoutingKey: eb.Key, ChannelID: chID, Err: err}
 				if cont, fatal := skipOrAbort(e); !cont {
@@ -2699,7 +2860,7 @@ func (c *Connection) recoverConnectionTopology(channels []*Channel) ([]TopologyR
 				NoLocal:     config.NoLocal,
 				NoAck:       config.AutoAck,
 				Exclusive:   config.Exclusive,
-				NoWait:      config.NoWait,
+				NoWait:      false,
 				Arguments:   config.Args,
 			}
 			res := &basicConsumeOk{}

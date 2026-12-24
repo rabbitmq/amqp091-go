@@ -429,15 +429,37 @@ func TestURI_ParseUriToString(t *testing.T) {
 			want: "amqps://some-host.com/foobar?cacertfile=C%3A%5Ccerts%5Cca.pem&certfile=%2Ffoo%2F%D0%BF%D1%80%D0%B8%D0%B2%D0%B5%D1%82%2Fcert.pem&keyfile=%2Ffoo%2F%E4%BD%A0%E5%A5%BD%2Fkey.pem&server_name_indication=example.com",
 		},
 		{name: "only server name indication", uri: "amqps://foo.bar?server_name_indication=example.com", want: "amqps://foo.bar/?server_name_indication=example.com"},
+		{
+			name: "auth mechanisms in order",
+			uri:  "amqps://foo.bar/?auth_mechanism=external&auth_mechanism=plain",
+			want: "amqps://foo.bar/?auth_mechanism=external&auth_mechanism=plain",
+		},
+		{name: "heartbeat", uri: "amqp://foo.bar/?heartbeat=5", want: "amqp://foo.bar/?heartbeat=5"},
+		{name: "heartbeat disabled", uri: "amqp://foo.bar/?heartbeat=0", want: "amqp://foo.bar/?heartbeat=0"},
+		{name: "connection timeout", uri: "amqp://foo.bar/?connection_timeout=5000", want: "amqp://foo.bar/?connection_timeout=5000"},
+		{name: "channel max", uri: "amqp://foo.bar/?channel_max=8", want: "amqp://foo.bar/?channel_max=8"},
+		{
+			name: "connection and TLS parameters",
+			uri:  "amqps://foo.bar/vhost?certfile=/c.pem&keyfile=/k.pem&auth_mechanism=external&heartbeat=2&connection_timeout=100&channel_max=16",
+			want: "amqps://foo.bar/vhost?auth_mechanism=external&certfile=%2Fc.pem&channel_max=16&connection_timeout=100&heartbeat=2&keyfile=%2Fk.pem",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			amqpUri, err := ParseURI(tt.uri)
 			if err != nil {
-				t.Errorf("ParseURI() error = %v", err)
+				t.Fatalf("ParseURI(%q) error = %v", tt.uri, err)
 			}
-			if got := amqpUri.String(); got != tt.want {
+			got := amqpUri.String()
+			if got != tt.want {
 				t.Errorf("String() = %v, want %v", got, tt.want)
+			}
+			roundTrip, err := ParseURI(got)
+			if err != nil {
+				t.Fatalf("ParseURI(%q) error = %v", got, err)
+			}
+			if !reflect.DeepEqual(roundTrip, amqpUri) {
+				t.Errorf("round trip = %#v, want %#v", roundTrip, amqpUri)
 			}
 		})
 	}

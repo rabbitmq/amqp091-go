@@ -108,6 +108,10 @@ type Channel struct {
 	// when recovery is enabled.
 	qosConfig atomic.Pointer[QosConfig]
 
+	// Offsets delivery tags across recoveries, since the broker restarts them at 1.
+	deliveryTagOffset  atomic.Uint64
+	maxSeenDeliveryTag atomic.Uint64
+
 	// Selects on any errors from shutdown during RPC
 	errors chan *Error
 
@@ -274,12 +278,21 @@ func (ch *Channel) shutdown(e *Error) {
 	ch.setClosed()
 
 	ch.destructorM.Lock()
+	defer ch.destructorM.Unlock()
+
 	if ch.destructed {
-		ch.destructorM.Unlock()
+		// An earlier shutdown with an error kept the resources open for recovery.
+		// Release them once a shutdown is terminal.
+		if e == nil || !ch.connection.IsRecoveryEnabled() {
+			ch.m.Lock()
+			defer ch.m.Unlock()
+			ch.notifyM.Lock()
+			defer ch.notifyM.Unlock()
+			ch.closeResources(channelShutdownError(e))
+		}
 		return
 	}
 	ch.destructed = true
-	defer ch.destructorM.Unlock()
 
 	ch.m.Lock()
 	defer ch.m.Unlock()
@@ -333,12 +346,16 @@ func (ch *Channel) shutdown(e *Error) {
 	close(ch.close)
 
 	if e == nil || !ch.connection.IsRecoveryEnabled() {
-		var err error
-		if e != nil {
-			err = fmt.Errorf("channel shutdown error: %w", e) // errors.As(err, &target) still unwraps to *Error
-		}
-		ch.closeResources(err)
+		ch.closeResources(channelShutdownError(e))
 	}
+}
+
+func channelShutdownError(e *Error) error {
+	if e == nil {
+		return nil
+	}
+	// errors.As(err, &target) still unwraps to *Error.
+	return fmt.Errorf("channel shutdown error: %w", e)
 }
 
 // send calls Channel.sendOpen() during normal operation.
@@ -591,11 +608,18 @@ func (ch *Channel) dispatch(msg message) {
 		}
 
 	case *basicDeliver:
+		m.DeliveryTag = ch.adjustDeliveryTag(m.DeliveryTag)
 		ch.consumers.send(m.ConsumerTag, newDelivery(ch, m))
 		// TODO log failed consumer and close channel, this can happen when
 		// deliveries are in flight and a no-wait cancel has happened
 
 	default:
+		// Adjust here rather than in Get so that the offset of the session the
+		// message arrived on is used, even if recovery happens before Get returns.
+		if getOk, ok := m.(*basicGetOk); ok {
+			getOk.DeliveryTag = ch.adjustDeliveryTag(getOk.DeliveryTag)
+		}
+
 		ch.m.Lock()
 		closeCh := ch.close
 		rpc := ch.rpc
@@ -714,17 +738,19 @@ code set to '200'.
 It is safe to call this method multiple times.
 */
 func (ch *Channel) Close() error {
-	ch.closeRecovery() // Stop any active recovery process
-
 	// Mark close-intent before racing for ch.reconnecting below. If
 	// reconnectChannel() hasn't started yet (e.g. it hasn't reached
-	// ch.reconnecting.Lock() and so closeRecovery() above found no cancel
+	// ch.reconnecting.Lock() and so closeRecovery() below finds no cancel
 	// channel to close), it has no other way to learn a close was
 	// requested. reconnectChannel() re-checks this immediately after
 	// acquiring ch.reconnecting, so setting it first guarantees it aborts
 	// instead of running its full retry loop while this call waits behind
-	// it. See Connection.Close() for the analogous connection-level fix.
+	// it. Setting it before closeRecovery() also means a recovery aborted by
+	// the cancel signal always sees closeInit. See Connection.Close() for the
+	// analogous connection-level fix.
 	ch.closeInit.Store(true)
+
+	ch.closeRecovery() // Stop any active recovery process
 
 	// Wait for any in-flight reconnectChannel() to fully settle before
 	// inspecting/tearing down state. See Connection.Close() for the analogous
@@ -733,6 +759,9 @@ func (ch *Channel) Close() error {
 	defer ch.reconnecting.Unlock()
 
 	if ch.IsClosed() {
+		// Release a channel that recovery kept registered after an error. This
+		// is a no-op for a channel that is already torn down.
+		ch.connection.teardownChannelIfCloseInit(ch)
 		return nil
 	}
 
@@ -1485,8 +1514,8 @@ Inflight messages, limited by Channel.Qos will be buffered until received from
 the returned chan.
 
 When the Channel or Connection is closed, all buffered and inflight messages will
-be dropped. RabbitMQ will requeue messages not acknowledged. In other words, dropped
-messages in this way won't be lost.
+be dropped. RabbitMQ requeues them unless autoAck is true, in which case they are
+already acknowledged, so they are lost.
 
 When the consumer tag is cancelled, all inflight messages will be delivered until
 the returned chan is closed.
@@ -1601,8 +1630,8 @@ Inflight messages, limited by Channel.Qos will be buffered until received from
 the returned chan.
 
 When the Channel or Connection is closed, all buffered and inflight messages will
-be dropped. RabbitMQ will requeue messages not acknowledged. In other words, dropped
-messages in this way won't be lost.
+be dropped. RabbitMQ requeues them unless autoAck is true, in which case they are
+already acknowledged, so they are lost.
 */
 func (ch *Channel) ConsumeWithContext(ctx context.Context, queue, consumer string, autoAck, exclusive, noLocal, noWait bool, args Table) (<-chan Delivery, error) {
 	// When we return from ch.call, there may be a delivery already for the
@@ -2092,6 +2121,9 @@ delivery.
 When autoAck is true, the server will automatically acknowledge this message so
 you don't have to.  But if you are unable to fully process this message before
 the channel or connection is closed, the message will not get requeued.
+
+With recovery enabled, the delivery tag of the returned delivery keeps
+increasing across recoveries instead of restarting at 1. See Channel.Ack.
 */
 func (ch *Channel) Get(queue string, autoAck bool) (msg Delivery, ok bool, err error) {
 	req := &basicGet{Queue: queue, NoAck: autoAck}
@@ -2337,14 +2369,30 @@ Channel.Consume or Channel.Get.
 Ack acknowledges all message received prior to the delivery tag when multiple
 is true.
 
+When recovery is enabled, delivery tags keep increasing across recoveries
+instead of restarting at 1. On an open channel, Ack returns nil without sending
+anything for a tag received before a recovery, because the server released
+those deliveries when the earlier channel session ended. The server requeues
+them, unless their queue was deleted, for example an exclusive or auto-delete
+queue.
+
 See also Delivery.Ack
 */
 func (ch *Channel) Ack(tag uint64, multiple bool) error {
 	ch.m.Lock()
 	defer ch.m.Unlock()
 
+	wireTag, ok := ch.wireDeliveryTag(tag)
+	if !ok {
+		if ch.IsClosed() {
+			return ErrClosed
+		}
+		Logger.Printf("Channel %d dropping basic.ack for pre-recovery delivery tag %d", ch.id, tag)
+		return nil
+	}
+
 	if err := ch.send(&basicAck{
-		DeliveryTag: tag,
+		DeliveryTag: wireTag,
 		Multiple:    multiple,
 	}); err != nil {
 		return err
@@ -2358,14 +2406,27 @@ Nack negatively acknowledges a delivery by its delivery tag.  Prefer this
 method to notify the server that you were not able to process this delivery and
 it must be redelivered or dropped.
 
+Like Ack, Nack returns nil on an open channel without sending anything for a
+tag received before a recovery, and requeue has no effect on such a delivery.
+See Ack for what the server does with it.
+
 See also Delivery.Nack
 */
 func (ch *Channel) Nack(tag uint64, multiple, requeue bool) error {
 	ch.m.Lock()
 	defer ch.m.Unlock()
 
+	wireTag, ok := ch.wireDeliveryTag(tag)
+	if !ok {
+		if ch.IsClosed() {
+			return ErrClosed
+		}
+		Logger.Printf("Channel %d dropping basic.nack for pre-recovery delivery tag %d", ch.id, tag)
+		return nil
+	}
+
 	if err := ch.send(&basicNack{
-		DeliveryTag: tag,
+		DeliveryTag: wireTag,
 		Multiple:    multiple,
 		Requeue:     requeue,
 	}); err != nil {
@@ -2380,14 +2441,27 @@ Reject negatively acknowledges a delivery by its delivery tag.  Prefer Nack
 over Reject when communicating with a RabbitMQ server because you can Nack
 multiple messages, reducing the amount of protocol messages to exchange.
 
+Like Ack, Reject returns nil on an open channel without sending anything for a
+tag received before a recovery, and requeue has no effect on such a delivery.
+See Ack for what the server does with it.
+
 See also Delivery.Reject
 */
 func (ch *Channel) Reject(tag uint64, requeue bool) error {
 	ch.m.Lock()
 	defer ch.m.Unlock()
 
+	wireTag, ok := ch.wireDeliveryTag(tag)
+	if !ok {
+		if ch.IsClosed() {
+			return ErrClosed
+		}
+		Logger.Printf("Channel %d dropping basic.reject for pre-recovery delivery tag %d", ch.id, tag)
+		return nil
+	}
+
 	if err := ch.send(&basicReject{
-		DeliveryTag: tag,
+		DeliveryTag: wireTag,
 		Requeue:     requeue,
 	}); err != nil {
 		return err
@@ -2494,24 +2568,62 @@ func (ch *Channel) watchChannel() {
 // Reconnect initiates automatic channel recovery,
 // re-opens the AMQP channel with the same channel id and configuration,
 // and re-establishes QoS, confirm or transaction mode, and consumer subscriptions.
+// The channel reaches StateOpen only once topology recovery has finished with it,
+// even if topology recovery returns an error and leaves the channel open.
+// Reconnect does nothing on an open channel, so calling it again does not
+// retry a topology recovery that failed and left the channel open. Close the
+// channel and open a new one instead.
 func (ch *Channel) Reconnect() error {
-	if err := ch.reconnectChannel(); err != nil {
+	reopened, err := ch.reconnectChannel()
+	if err != nil {
 		return err
 	}
+	// The channel is already open, for example when the close error of a
+	// failed attempt is handled after a later attempt succeeded. Replaying its
+	// topology now would race the application's own calls.
+	if !reopened {
+		return nil
+	}
 
-	// Recover topology for this channel
+	var skippedTopologyEntities []TopologyRecoveryEntity
 	if ch.connection.IsTopologyRecoveryEnabled() {
-		skippedTopologyEntities, err := ch.connection.Config.Recovery.TopologyRecovery.RecoverTopology(ch.connection, []*Channel{ch})
+		skippedTopologyEntities, err = ch.connection.Config.Recovery.TopologyRecovery.RecoverTopology(ch.connection, []*Channel{ch})
 		if err != nil {
 			Logger.Printf("Channel %d recovery topology error: %v", ch.id, err)
-			return err
 		}
 		for _, e := range skippedTopologyEntities {
 			Logger.Printf("Channel %d topology recovery skipped entity: %v", ch.id, e)
 		}
 	}
 
-	return nil
+	// A channel left open by a failed topology recovery is reported open too,
+	// so it doesn't stay in StateReconnecting if the caller doesn't close it.
+	ch.setRecovered(skippedTopologyEntities, false)
+	return err
+}
+
+// setRecovered moves a channel that recovery reopened to StateOpen, once
+// recovery no longer sends anything on it. It does nothing if the channel was
+// closed in the meantime, or if Close() was called and is waiting for
+// ch.reconnecting. Holding ch.reconnecting orders it with Close() and with a
+// new reconnectChannel() after a later soft error.
+//
+// byConnection is false for channel-level recovery. It then also does nothing
+// unless the connection is open. If the connection dropped during channel
+// recovery, connection recovery reports the channel open once it has
+// recovered the channel's topology. If the connection is closing, it closes
+// the channel.
+func (ch *Channel) setRecovered(skippedTopologyEntities []TopologyRecoveryEntity, byConnection bool) {
+	ch.reconnecting.Lock()
+	defer ch.reconnecting.Unlock()
+
+	if ch.IsClosed() || ch.closeInit.Load() {
+		return
+	}
+	if !byConnection && ch.connection.lifeCycle.State() != StateOpen {
+		return
+	}
+	ch.lifeCycle.setStateOpen(skippedTopologyEntities)
 }
 
 // openChannelSession resets client-side state, opens a fresh broker channel,
@@ -2527,8 +2639,9 @@ func (ch *Channel) openChannelSession() (openSucceeded bool, err error) {
 	// both callers hold that mutex, so this check is the single point that
 	// keeps either from resurrecting a channel Close() already committed to
 	// closing. See reconnectChannel() for the analogous per-caller check this
-	// supersedes.
-	if ch.closeInit.Load() {
+	// supersedes. The lifecycle check also refuses a channel that a teardown,
+	// such as recovery giving up, has already closed.
+	if ch.closeInit.Load() || ch.lifeCycle.isClosing() {
 		return false, ErrClosed
 	}
 
@@ -2568,8 +2681,17 @@ func (ch *Channel) reopenIfClosed() {
 		return
 	}
 
+	// Close() was called on this channel, so tear it down instead of
+	// re-registering it, which would make the next connection recovery
+	// try to reopen it.
+	if ch.connection.teardownChannelIfCloseInit(ch) {
+		return
+	}
+
+	if !ch.lifeCycle.setStateReconnecting() {
+		return
+	}
 	Logger.Printf("topology recovery: channel %d closed by broker soft error; reopening for remaining entities", ch.id)
-	ch.lifeCycle.SetState(StateReconnecting, nil)
 
 	// Make sure the channel id is registered before sending channel.open.
 	ch.connection.reregisterChannel(ch)
@@ -2580,25 +2702,23 @@ func (ch *Channel) reopenIfClosed() {
 			_ = ch.call(&channelClose{ReplyCode: replySuccess, ReplyText: "Topology recovery"}, &channelCloseOk{})
 		}
 		ch.setClosed()
-		return
 	}
-
-	ch.lifeCycle.SetState(StateOpen, nil)
 }
 
 // reconnectChannel opens a fresh channel on the broker and performs basic setup (QoS, confirm or transaction mode).
-// It does NOT recover the channel's topology.
+// reopened is false when the channel was already open, so there is nothing to recover.
+// It does NOT recover the channel's topology, and leaves the channel in StateReconnecting:
+// the caller moves it to StateOpen with setRecovered once recovery is done with it.
 //
 // Applications must coordinate with in-progress recovery rather than calling into the
 // Channel unconditionally: register NotifyStateChange and hold off on new operations on
-// this Channel until state is StateOpen again. In order to reopen the channel, IsClosed()
-// will momentarily return false before the channel.open handshake actually completes — a
-// call made on this Channel in that window, without waiting for StateOpen, can interleave a
-// frame with the handshake and cause the broker to reject it as a protocol violation.
-// Waiting for StateOpen via NotifyStateChange before issuing new calls avoids this entirely.
-func (ch *Channel) reconnectChannel() error {
+// this Channel until state is StateOpen again. IsClosed() returns false as soon as the
+// channel is being reopened, while recovery still sends channel.open, QoS, confirm and
+// topology frames on it. A call made in that window can interleave its frames with
+// recovery's, or take the reply to one of recovery's calls.
+func (ch *Channel) reconnectChannel() (reopened bool, _ error) {
 	if !ch.connection.IsRecoveryEnabled() {
-		return ErrClosed
+		return false, ErrClosed
 	}
 
 	ch.reconnecting.Lock()
@@ -2615,14 +2735,16 @@ func (ch *Channel) reconnectChannel() error {
 	// instead of returning immediately. See Connection.Reconnect() for the
 	// analogous connection-level race.
 	if ch.closeInit.Load() {
-		return ErrClosed
+		return false, ErrClosed
 	}
 
 	if !ch.IsClosed() {
-		return nil
+		return false, nil
 	}
 
-	ch.lifeCycle.SetState(StateReconnecting, nil)
+	if !ch.lifeCycle.setStateReconnecting() {
+		return false, ErrClosed
+	}
 
 	cancelCh := ch.NotifyRecoveryCancel(make(chan struct{}))
 
@@ -2635,7 +2757,7 @@ func (ch *Channel) reconnectChannel() error {
 		select {
 		case <-cancelCh:
 			Logger.Printf("Channel %d recovery aborted: channel closed.", ch.id)
-			return ErrClosed
+			return false, ErrClosed
 		default:
 		}
 
@@ -2647,7 +2769,7 @@ func (ch *Channel) reconnectChannel() error {
 			select {
 			case <-cancelCh:
 				Logger.Printf("Channel %d recovery aborted: channel closed during backoff.", ch.id)
-				return ErrClosed
+				return false, ErrClosed
 			case <-time.After(ch.connection.RetryInterval() + jitter):
 			}
 		}
@@ -2670,14 +2792,12 @@ func (ch *Channel) reconnectChannel() error {
 			continue
 		}
 
-		// Channel session is successfully opened!
-		ch.lifeCycle.SetState(StateOpen, nil)
-		return nil
+		return true, nil
 	}
 
 	Logger.Printf("Channel %d recovery exhausted all %d retries", ch.id, ch.connection.MaxRetryCount())
 	ch.setClosed()
-	return err
+	return false, err
 }
 
 func (ch *Channel) setupChannelBasic() error {
@@ -2721,12 +2841,41 @@ func (ch *Channel) resetState() {
 	ch.close = make(chan struct{})
 	ch.rpc = make(chan message)
 
+	ch.deliveryTagOffset.Add(ch.maxSeenDeliveryTag.Swap(0))
+
 	if ch.confirms != nil {
 		ch.confirms.reset()
 	}
 
 	// The broker discarded the previous session's uncommitted transaction.
 	ch.tx.abortPending()
+}
+
+// adjustDeliveryTag records a delivery tag received from the broker and
+// returns the tag exposed to the application.
+func (ch *Channel) adjustDeliveryTag(tag uint64) uint64 {
+	for {
+		maxSeen := ch.maxSeenDeliveryTag.Load()
+		if tag <= maxSeen || ch.maxSeenDeliveryTag.CompareAndSwap(maxSeen, tag) {
+			break
+		}
+	}
+	return tag + ch.deliveryTagOffset.Load()
+}
+
+// wireDeliveryTag returns the broker tag for an application delivery tag, or
+// false when the tag belongs to an earlier channel session. Tag 0 is passed
+// through unchanged because with multiple set it means all outstanding
+// deliveries.
+func (ch *Channel) wireDeliveryTag(tag uint64) (uint64, bool) {
+	if tag == 0 {
+		return 0, true
+	}
+	offset := ch.deliveryTagOffset.Load()
+	if tag <= offset {
+		return 0, false
+	}
+	return tag - offset, true
 }
 
 // TopologyConfiguration returns a cloned, read-only snapshot of topology tracked for recovery.

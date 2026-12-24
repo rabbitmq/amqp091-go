@@ -649,6 +649,1001 @@ func TestReconnectAbortsWhenCloseWonTheRace(t *testing.T) {
 	}
 }
 
+// recoveringPair is a connection with two open channels whose first socket
+// can be dropped, and whose redial blocks until allowRedial is closed.
+type recoveringPair struct {
+	conn        *Connection
+	ch1, ch2    *Channel
+	srv1, srv2  *server
+	allowRedial chan struct{}
+	states      chan *StateChanged
+}
+
+func newRecoveringPair(t *testing.T) *recoveringPair {
+	t.Helper()
+	rwc1, srv1 := newSession(t)
+	rwc2, srv2 := newSession(t)
+	t.Cleanup(func() {
+		_ = rwc1.Close()
+		_ = rwc2.Close()
+	})
+
+	allowRedial := make(chan struct{})
+	var dials atomic.Int32
+	dial := func(network, addr string) (net.Conn, error) {
+		switch dials.Add(1) {
+		case 1:
+			return fakeNetConn{rwc1}, nil
+		case 2:
+			<-allowRedial
+			return fakeNetConn{rwc2}, nil
+		default:
+			return nil, errors.New("unexpected redial")
+		}
+	}
+
+	go func() {
+		srv1.connectionOpen()
+		srv1.channelOpen(1)
+		srv1.channelOpen(2)
+	}()
+
+	conn, err := DialConfig("amqp://guest:guest@localhost:5672/", Config{
+		Dial: dial,
+		Recovery: &Recovery{
+			ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 2, RetryInterval: time.Millisecond},
+		},
+	})
+	if err != nil {
+		t.Fatalf("DialConfig: %v", err)
+	}
+	ch1, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("ch1: %v", err)
+	}
+	ch2, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("ch2: %v", err)
+	}
+
+	states := make(chan *StateChanged, 10)
+	conn.NotifyStateChange(states)
+
+	return &recoveringPair{conn: conn, ch1: ch1, ch2: ch2, srv1: srv1, srv2: srv2, allowRedial: allowRedial, states: states}
+}
+
+// recoverOnlyCh2 lets the redial through, serves a recovery that reopens only
+// channel 2, and waits for the connection to reach StateOpen.
+func (p *recoveringPair) recoverOnlyCh2(t *testing.T) {
+	t.Helper()
+	go func() {
+		p.srv2.connectionOpen()
+		p.srv2.channelOpen(2)
+		p.srv2.connectionClose()
+	}()
+	close(p.allowRedial)
+
+	if got := waitForLifeCycleState(t, p.states, StateOpen, StateClosed); got != StateOpen {
+		t.Fatalf("expected recovery to reach StateOpen, got %v", got)
+	}
+	if p.ch2.IsClosed() {
+		t.Fatal("expected ch2 to be recovered")
+	}
+}
+
+func assertChannelTornDown(t *testing.T, conn *Connection, ch *Channel, closes chan *Error) {
+	t.Helper()
+	if state := ch.lifeCycle.State(); state != StateClosed {
+		t.Fatalf("expected channel %d in StateClosed, got %v", ch.id, state)
+	}
+	select {
+	case _, ok := <-closes:
+		if ok {
+			t.Fatalf("expected channel %d NotifyClose listener to be closed", ch.id)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("channel %d NotifyClose listener was not closed", ch.id)
+	}
+	conn.m.Lock()
+	_, registered := conn.channels[ch.id]
+	conn.m.Unlock()
+	if registered {
+		t.Fatalf("expected channel %d to be removed from the connection", ch.id)
+	}
+}
+
+// waitForLifeCycleState returns the first state in want that states reports,
+// failing the test if none arrives within the timeout.
+func waitForLifeCycleState(t *testing.T, states chan *StateChanged, want ...LifeCycleState) LifeCycleState {
+	t.Helper()
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case sc := <-states:
+			for _, w := range want {
+				if sc.To == w {
+					return sc.To
+				}
+			}
+		case <-timeout:
+			t.Fatalf("timed out waiting for state %v", want)
+		}
+	}
+}
+
+// TestChannelCloseDuringConnectionRecovery covers
+// https://github.com/rabbitmq/amqp091-go/issues/426: closing one channel while
+// the connection is recovering must not make recovery fail for the others.
+func TestChannelCloseDuringConnectionRecovery(t *testing.T) {
+	p := newRecoveringPair(t)
+	closes := p.ch1.NotifyClose(make(chan *Error, 1))
+
+	_ = p.srv1.S.Close()
+	waitForLifeCycleState(t, p.states, StateReconnecting)
+	if e := <-closes; e == nil {
+		t.Fatal("expected the connection drop error on NotifyClose")
+	}
+
+	if err := p.ch1.Close(); err != nil {
+		t.Fatalf("ch1.Close() during recovery: %v", err)
+	}
+
+	p.recoverOnlyCh2(t)
+	assertChannelTornDown(t, p.conn, p.ch1, closes)
+
+	if err := p.conn.Close(); err != nil {
+		t.Fatalf("conn.Close(): %v", err)
+	}
+}
+
+// TestChannelCloseRacingConnectionDrop covers a Close() whose channel.close is
+// cut off by the connection dropping: recovery must skip the channel and tear
+// it down.
+func TestChannelCloseRacingConnectionDrop(t *testing.T) {
+	p := newRecoveringPair(t)
+	closes := p.ch1.NotifyClose(make(chan *Error, 1))
+
+	closed := make(chan error, 1)
+	go func() { closed <- p.ch1.Close() }()
+
+	p.srv1.recv(1, &channelClose{})
+	_ = p.srv1.S.Close()
+
+	select {
+	case err := <-closed:
+		t.Logf("ch1.Close() returned: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("ch1.Close() did not return after the connection dropped")
+	}
+	waitForLifeCycleState(t, p.states, StateReconnecting)
+	if e := <-closes; e == nil {
+		t.Fatal("expected the connection drop error on NotifyClose")
+	}
+
+	p.recoverOnlyCh2(t)
+	assertChannelTornDown(t, p.conn, p.ch1, closes)
+
+	if err := p.conn.Close(); err != nil {
+		t.Fatalf("conn.Close(): %v", err)
+	}
+}
+
+// TestReopenIfClosedSkipsClosedChannel covers
+// https://github.com/rabbitmq/amqp091-go/issues/442: topology recovery must
+// not re-register a channel the application closed.
+func TestReopenIfClosedSkipsClosedChannel(t *testing.T) {
+	rwc, srv := newSession(t)
+	t.Cleanup(func() { _ = rwc.Close() })
+
+	go func() {
+		srv.connectionOpen()
+		srv.channelOpen(1)
+		srv.connectionClose()
+	}()
+
+	conn, err := DialConfig("amqp://guest:guest@localhost:5672/", Config{
+		Dial:     func(network, addr string) (net.Conn, error) { return fakeNetConn{rwc}, nil },
+		Recovery: &Recovery{},
+	})
+	if err != nil {
+		t.Fatalf("DialConfig: %v", err)
+	}
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel: %v", err)
+	}
+	closes := ch.NotifyClose(make(chan *Error, 1))
+
+	// Simulate a broker soft error during topology recovery, which leaves the
+	// channel closed but registered, followed by an application Close().
+	ch.recoveringTopology.Store(true)
+	ch.shutdown(&Error{Code: PreconditionFailed, Reason: "test"})
+	if err := ch.Close(); err != nil {
+		t.Fatalf("ch.Close(): %v", err)
+	}
+
+	ch.reopenIfClosed()
+	ch.recoveringTopology.Store(false)
+	assertChannelTornDown(t, conn, ch, closes)
+
+	if err := conn.Close(); err != nil {
+		t.Fatalf("conn.Close(): %v", err)
+	}
+}
+
+// TestReopenIfClosedTearsDownChannelClosedDuringReopen covers a Close() that
+// waits for an in-flight reopen which then fails: the channel must be torn
+// down rather than left closed but registered.
+func TestReopenIfClosedTearsDownChannelClosedDuringReopen(t *testing.T) {
+	rwc, srv := newSession(t)
+	t.Cleanup(func() { _ = rwc.Close() })
+
+	reopenSent := make(chan struct{})
+	rejectReopen := make(chan struct{})
+	go func() {
+		srv.connectionOpen()
+		srv.channelOpen(1)
+		srv.recv(1, &channelOpen{})
+		close(reopenSent)
+		<-rejectReopen
+		srv.send(1, &channelClose{ReplyCode: PreconditionFailed, ReplyText: "test"})
+		srv.recv(1, &channelCloseOk{})
+		srv.connectionClose()
+	}()
+
+	conn, err := DialConfig("amqp://guest:guest@localhost:5672/", Config{
+		Dial:     func(network, addr string) (net.Conn, error) { return fakeNetConn{rwc}, nil },
+		Recovery: &Recovery{},
+	})
+	if err != nil {
+		t.Fatalf("DialConfig: %v", err)
+	}
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel: %v", err)
+	}
+	closes := ch.NotifyClose(make(chan *Error, 1))
+
+	ch.recoveringTopology.Store(true)
+	ch.shutdown(&Error{Code: PreconditionFailed, Reason: "test"})
+
+	reopened := make(chan struct{})
+	go func() {
+		ch.reopenIfClosed()
+		close(reopened)
+	}()
+	select {
+	case <-reopenSent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reopenIfClosed() did not send channel.open")
+	}
+
+	closed := make(chan error, 1)
+	go func() { closed <- ch.Close() }()
+	deadline := time.Now().Add(5 * time.Second)
+	for !ch.closeInit.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("ch.Close() did not mark the channel as closing")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case err := <-closed:
+		t.Fatalf("ch.Close() returned %v before the reopen finished", err)
+	default:
+	}
+	close(rejectReopen)
+
+	select {
+	case <-reopened:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reopenIfClosed() did not return after the reopen was rejected")
+	}
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("ch.Close(): %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ch.Close() did not return")
+	}
+	ch.recoveringTopology.Store(false)
+	assertChannelTornDown(t, conn, ch, closes)
+
+	if err := conn.Close(); err != nil {
+		t.Fatalf("conn.Close(): %v", err)
+	}
+}
+
+// TestChannelRecoveryReportsOpenAfterTopology covers
+// https://github.com/rabbitmq/amqp091-go/issues/427 for channel-level
+// recovery: the channel stays in StateReconnecting while its topology is
+// redeclared, a reopen after a rejected redeclare doesn't report it open, and
+// its StateOpen transition carries the skipped entity.
+func TestChannelRecoveryReportsOpenAfterTopology(t *testing.T) {
+	rwc, srv := newSession(t)
+	t.Cleanup(func() { _ = rwc.Close() })
+
+	redeclaring := make(chan struct{})
+	reject := make(chan struct{})
+	go func() {
+		srv.connectionOpen()
+		srv.channelOpen(1)
+		srv.recv(1, &exchangeDeclare{})
+		srv.send(1, &exchangeDeclareOk{})
+
+		srv.send(1, &channelClose{ReplyCode: PreconditionFailed, ReplyText: "test"})
+		srv.recv(1, &channelCloseOk{})
+		srv.channelOpen(1)
+		srv.recv(1, &exchangeDeclare{})
+		close(redeclaring)
+		<-reject
+		srv.send(1, &channelClose{ReplyCode: PreconditionFailed, ReplyText: "test"})
+		srv.recv(1, &channelCloseOk{})
+		srv.channelOpen(1)
+		srv.connectionClose()
+	}()
+
+	conn, err := DialConfig("amqp://guest:guest@localhost:5672/", Config{
+		Dial:     func(network, addr string) (net.Conn, error) { return fakeNetConn{rwc}, nil },
+		Recovery: &Recovery{},
+	})
+	if err != nil {
+		t.Fatalf("DialConfig: %v", err)
+	}
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel: %v", err)
+	}
+	states := make(chan *StateChanged, 10)
+	ch.NotifyStateChange(states)
+	if err := ch.ExchangeDeclare("x", "direct", false, false, false, false, nil); err != nil {
+		t.Fatalf("ExchangeDeclare: %v", err)
+	}
+
+	select {
+	case <-redeclaring:
+	case <-time.After(5 * time.Second):
+		t.Fatal("channel recovery did not redeclare the exchange")
+	}
+	if got := waitForLifeCycleState(t, states, StateReconnecting); got != StateReconnecting {
+		t.Fatalf("expected StateReconnecting, got %v", got)
+	}
+	if state := ch.lifeCycle.State(); state != StateReconnecting {
+		t.Fatalf("expected the channel in StateReconnecting during the redeclare, got %v", state)
+	}
+	close(reject)
+
+	var sc *StateChanged
+	select {
+	case sc = <-states:
+	case <-time.After(5 * time.Second):
+		t.Fatal("channel did not reach StateOpen")
+	}
+	if sc.From != StateReconnecting || sc.To != StateOpen {
+		t.Fatalf("expected StateReconnecting→StateOpen, got %v", sc)
+	}
+	if len(sc.SkippedTopologyEntities) != 1 || sc.SkippedTopologyEntities[0].EntityName != "x" {
+		t.Fatalf("expected exchange x as the only skipped entity, got %v", sc.SkippedTopologyEntities)
+	}
+
+	if err := conn.Close(); err != nil {
+		t.Fatalf("conn.Close(): %v", err)
+	}
+}
+
+// TestConnectionRecoveryReportsChannelOpenAfterTopology covers
+// https://github.com/rabbitmq/amqp091-go/issues/427 for connection-level
+// recovery: a reopened channel stays in StateReconnecting until topology
+// recovery is done, and reaches StateOpen before the connection does.
+func TestConnectionRecoveryReportsChannelOpenAfterTopology(t *testing.T) {
+	rwc1, srv1 := newSession(t)
+	rwc2, srv2 := newSession(t)
+	t.Cleanup(func() {
+		_ = rwc1.Close()
+		_ = rwc2.Close()
+	})
+
+	var dials atomic.Int32
+	dial := func(network, addr string) (net.Conn, error) {
+		if dials.Add(1) == 1 {
+			return fakeNetConn{rwc1}, nil
+		}
+		return fakeNetConn{rwc2}, nil
+	}
+
+	go func() {
+		srv1.connectionOpen()
+		srv1.channelOpen(1)
+		srv1.recv(1, &exchangeDeclare{})
+		srv1.send(1, &exchangeDeclareOk{})
+	}()
+
+	conn, err := DialConfig("amqp://guest:guest@localhost:5672/", Config{
+		Dial: dial,
+		Recovery: &Recovery{
+			ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 2, RetryInterval: time.Millisecond},
+		},
+	})
+	if err != nil {
+		t.Fatalf("DialConfig: %v", err)
+	}
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel: %v", err)
+	}
+	if err := ch.ExchangeDeclare("x", "direct", false, false, false, false, nil); err != nil {
+		t.Fatalf("ExchangeDeclare: %v", err)
+	}
+	connStates := make(chan *StateChanged, 10)
+	conn.NotifyStateChange(connStates)
+	chStates := make(chan *StateChanged, 10)
+	ch.NotifyStateChange(chStates)
+
+	redeclaring := make(chan struct{})
+	release := make(chan struct{})
+	go func() {
+		srv2.connectionOpen()
+		srv2.channelOpen(1)
+		srv2.recv(1, &exchangeDeclare{})
+		close(redeclaring)
+		<-release
+		srv2.send(1, &exchangeDeclareOk{})
+		srv2.connectionClose()
+	}()
+	_ = srv1.S.Close()
+
+	select {
+	case <-redeclaring:
+	case <-time.After(5 * time.Second):
+		t.Fatal("connection recovery did not redeclare the exchange")
+	}
+	waitForLifeCycleState(t, connStates, StateReconnecting)
+	waitForLifeCycleState(t, chStates, StateReconnecting)
+	if state := ch.lifeCycle.State(); state != StateReconnecting {
+		t.Fatalf("expected the channel in StateReconnecting during the redeclare, got %v", state)
+	}
+	close(release)
+
+	waitForLifeCycleState(t, connStates, StateOpen)
+	if state := ch.lifeCycle.State(); state != StateOpen {
+		t.Fatalf("expected the channel in StateOpen once the connection is, got %v", state)
+	}
+
+	if err := conn.Close(); err != nil {
+		t.Fatalf("conn.Close(): %v", err)
+	}
+}
+
+// TestChannelRecoveryIgnoresStaleCloseError checks that the close error of a
+// failed channel recovery attempt, handled after a later attempt reopened the
+// channel, doesn't replay the channel's topology once it is open.
+func TestChannelRecoveryIgnoresStaleCloseError(t *testing.T) {
+	rwc, srv := newSession(t)
+	t.Cleanup(func() { _ = rwc.Close() })
+
+	afterRecovery := make(chan []message, 1)
+	handled := make(chan struct{}, 2)
+	go func() {
+		srv.connectionOpen()
+		srv.channelOpen(1)
+		srv.recv(1, &basicQos{})
+		srv.send(1, &basicQosOk{})
+		srv.recv(1, &exchangeDeclare{})
+		srv.send(1, &exchangeDeclareOk{})
+		srv.recv(1, &queueDeclare{})
+		srv.send(1, &channelClose{ReplyCode: NotFound, ReplyText: "NOT_FOUND - no queue"})
+		srv.recv(1, &channelCloseOk{})
+
+		// The first attempt fails while restoring QoS. Its close error waits
+		// in watchChannel's listener while recovery retries.
+		srv.channelOpen(1)
+		srv.recv(1, &basicQos{})
+		srv.send(1, &channelClose{ReplyCode: NotFound, ReplyText: "NOT_FOUND - simulated"})
+		srv.recv(1, &channelCloseOk{})
+
+		srv.channelOpen(1)
+		srv.recv(1, &basicQos{})
+		srv.send(1, &basicQosOk{})
+		srv.recv(1, &exchangeDeclare{})
+		srv.send(1, &exchangeDeclareOk{})
+
+		afterRecovery <- methodsUntilConnectionClose(srv)
+	}()
+
+	conn, err := DialConfig("amqp://guest:guest@localhost:5672/", Config{
+		Dial: func(network, addr string) (net.Conn, error) { return fakeNetConn{rwc}, nil },
+		Recovery: &Recovery{
+			ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 2, RetryInterval: time.Millisecond},
+			ConnectionRecovery: signalChannelCloseRecovery{&DefaultConnectionRecovery{}, handled},
+		},
+	})
+	if err != nil {
+		t.Fatalf("DialConfig: %v", err)
+	}
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel: %v", err)
+	}
+	if err := ch.Qos(10, 0, false); err != nil {
+		t.Fatalf("Qos: %v", err)
+	}
+	if err := ch.ExchangeDeclare("x", "direct", false, false, false, false, nil); err != nil {
+		t.Fatalf("ExchangeDeclare: %v", err)
+	}
+	states := make(chan *StateChanged, 10)
+	ch.NotifyStateChange(states)
+
+	if _, err := ch.QueueDeclarePassive("missing", false, false, false, false, nil); err == nil {
+		t.Fatal("expected the passive declare to fail")
+	}
+	waitForLifeCycleState(t, states, StateOpen)
+	// The soft error, then the stale close error of the failed attempt.
+	for i := 0; i < 2; i++ {
+		select {
+		case <-handled:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("channel close error %d was not handled", i+1)
+		}
+	}
+
+	if err := conn.Close(); err != nil {
+		t.Fatalf("conn.Close(): %v", err)
+	}
+	select {
+	case methods := <-afterRecovery:
+		if len(methods) != 0 {
+			t.Fatalf("expected nothing sent on the channel after it was recovered, got %d methods starting with %T", len(methods), methods[0])
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server did not receive connection.close")
+	}
+}
+
+type signalChannelCloseRecovery struct {
+	*DefaultConnectionRecovery
+	handled chan struct{}
+}
+
+func (r signalChannelCloseRecovery) OnChannelClose(ch *Channel, err *Error) {
+	r.DefaultConnectionRecovery.OnChannelClose(ch, err)
+	select {
+	case r.handled <- struct{}{}:
+	default:
+	}
+}
+
+// TestChannelRecoveryLeavesStateOpenToConnectionRecovery covers a connection
+// drop during channel-level topology recovery: the channel-level pass must not
+// report the channel open while connection recovery is redeclaring on it.
+func TestChannelRecoveryLeavesStateOpenToConnectionRecovery(t *testing.T) {
+	rwc1, srv1 := newSession(t)
+	rwc2, srv2 := newSession(t)
+	t.Cleanup(func() {
+		_ = rwc1.Close()
+		_ = rwc2.Close()
+	})
+
+	var dials atomic.Int32
+	dial := func(network, addr string) (net.Conn, error) {
+		if dials.Add(1) == 1 {
+			return fakeNetConn{rwc1}, nil
+		}
+		return fakeNetConn{rwc2}, nil
+	}
+
+	channelReplaying := make(chan struct{})
+	go func() {
+		srv1.connectionOpen()
+		srv1.channelOpen(1)
+		srv1.recv(1, &exchangeDeclare{})
+		srv1.send(1, &exchangeDeclareOk{})
+		srv1.recv(1, &queueDeclare{})
+		srv1.send(1, &channelClose{ReplyCode: NotFound, ReplyText: "NOT_FOUND - no queue"})
+		srv1.recv(1, &channelCloseOk{})
+		srv1.channelOpen(1)
+		srv1.recv(1, &exchangeDeclare{})
+		close(channelReplaying)
+	}()
+
+	connReplaying := make(chan struct{})
+	release := make(chan struct{})
+	go func() {
+		srv2.connectionOpen()
+		srv2.channelOpen(1)
+		srv2.recv(1, &exchangeDeclare{})
+		close(connReplaying)
+		<-release
+		srv2.send(1, &exchangeDeclareOk{})
+		srv2.connectionClose()
+	}()
+
+	channelRecovered := make(chan struct{}, 1)
+	conn, err := DialConfig("amqp://guest:guest@localhost:5672/", Config{
+		Dial: dial,
+		Recovery: &Recovery{
+			ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 2, RetryInterval: time.Millisecond},
+			ConnectionRecovery: signalChannelCloseRecovery{&DefaultConnectionRecovery{}, channelRecovered},
+			// Holds the channel-level pass, whose redeclare failed with the
+			// connection drop, until connection recovery is redeclaring.
+			OnTopologyEntityError: func(*Connection, TopologyRecoveryEntity) bool {
+				select {
+				case <-connReplaying:
+				case <-time.After(5 * time.Second):
+				}
+				return true
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("DialConfig: %v", err)
+	}
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel: %v", err)
+	}
+	if err := ch.ExchangeDeclare("x", "direct", false, false, false, false, nil); err != nil {
+		t.Fatalf("ExchangeDeclare: %v", err)
+	}
+	connStates := make(chan *StateChanged, 10)
+	conn.NotifyStateChange(connStates)
+
+	if _, err := ch.QueueDeclarePassive("missing", false, false, false, false, nil); err == nil {
+		t.Fatal("expected the passive declare to fail")
+	}
+	select {
+	case <-channelReplaying:
+	case <-time.After(5 * time.Second):
+		t.Fatal("channel recovery did not redeclare the exchange")
+	}
+	_ = srv1.S.Close()
+
+	select {
+	case <-channelRecovered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("channel recovery did not finish")
+	}
+	if state := ch.lifeCycle.State(); state != StateReconnecting {
+		t.Fatalf("expected the channel in StateReconnecting during connection recovery's redeclare, got %v", state)
+	}
+	close(release)
+
+	waitForLifeCycleState(t, connStates, StateOpen)
+	if state := ch.lifeCycle.State(); state != StateOpen {
+		t.Fatalf("expected the channel in StateOpen once the connection is, got %v", state)
+	}
+
+	if err := conn.Close(); err != nil {
+		t.Fatalf("conn.Close(): %v", err)
+	}
+}
+
+// TestChannelReconnectAfterTeardown checks that a channel torn down after its
+// recovery gave up can't be reopened: Reconnect sends nothing and the channel
+// stays in StateClosed.
+func TestChannelReconnectAfterTeardown(t *testing.T) {
+	rwc, srv := newSession(t)
+	t.Cleanup(func() { _ = rwc.Close() })
+
+	go func() {
+		srv.connectionOpen()
+		srv.channelOpen(1)
+		srv.connectionClose()
+	}()
+
+	conn, err := DialConfig("amqp://guest:guest@localhost:5672/", Config{
+		Dial:     func(network, addr string) (net.Conn, error) { return fakeNetConn{rwc}, nil },
+		Recovery: &Recovery{},
+	})
+	if err != nil {
+		t.Fatalf("DialConfig: %v", err)
+	}
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel: %v", err)
+	}
+
+	ch.cleanup(errors.New("channel recovery gave up"))
+	conn.releaseChannel(ch)
+
+	reconnected := make(chan error, 1)
+	go func() { reconnected <- ch.Reconnect() }()
+	select {
+	case err := <-reconnected:
+		if !errors.Is(err, ErrClosed) {
+			t.Fatalf("expected ErrClosed from Reconnect, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Reconnect did not return")
+	}
+	if state := ch.lifeCycle.State(); state != StateClosed {
+		t.Fatalf("expected the channel in StateClosed, got %v", state)
+	}
+
+	if err := conn.Close(); err != nil {
+		t.Fatalf("conn.Close(): %v", err)
+	}
+}
+
+// TestConnectionReconnectAfterRecoveryGaveUp checks that a connection whose
+// recovery gave up can't be reopened: Reconnect doesn't dial and the
+// connection stays in StateClosed.
+func TestConnectionReconnectAfterRecoveryGaveUp(t *testing.T) {
+	rwc, srv := newSession(t)
+	t.Cleanup(func() { _ = rwc.Close() })
+
+	var dials atomic.Int32
+	dial := func(network, addr string) (net.Conn, error) {
+		if dials.Add(1) == 1 {
+			return fakeNetConn{rwc}, nil
+		}
+		return nil, errors.New("broker unreachable")
+	}
+
+	go srv.connectionOpen()
+
+	conn, err := DialConfig("amqp://guest:guest@localhost:5672/", Config{
+		Dial: dial,
+		Recovery: &Recovery{
+			ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 1, RetryInterval: time.Millisecond},
+		},
+	})
+	if err != nil {
+		t.Fatalf("DialConfig: %v", err)
+	}
+	states := make(chan *StateChanged, 10)
+	conn.NotifyStateChange(states)
+
+	_ = srv.S.Close()
+	waitForLifeCycleState(t, states, StateClosed)
+
+	if err := conn.Reconnect(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("expected ErrClosed from Reconnect, got %v", err)
+	}
+	if n := dials.Load(); n != 2 {
+		t.Fatalf("expected the initial dial and one recovery attempt, got %d dials", n)
+	}
+	if state := conn.lifeCycle.State(); state != StateClosed {
+		t.Fatalf("expected the connection in StateClosed, got %v", state)
+	}
+}
+
+// methodsUntilConnectionClose returns the methods the client sends until
+// connection.close, which it answers.
+func methodsUntilConnectionClose(srv *server) []message {
+	var methods []message
+	for {
+		f, err := srv.r.ReadFrame()
+		if err != nil {
+			return methods
+		}
+		mf, ok := f.(*methodFrame)
+		if !ok {
+			continue
+		}
+		if _, ok := mf.Method.(*connectionClose); ok {
+			srv.send(0, &connectionCloseOk{})
+			return methods
+		}
+		methods = append(methods, mf.Method)
+	}
+}
+
+type signalConnectionCloseRecovery struct {
+	*DefaultConnectionRecovery
+	handled chan struct{}
+}
+
+func (r signalConnectionCloseRecovery) OnConnectionClose(conn *Connection, err *Error) {
+	r.DefaultConnectionRecovery.OnConnectionClose(conn, err)
+	select {
+	case r.handled <- struct{}{}:
+	default:
+	}
+}
+
+// TestChannelRecoveryGivesUpWithoutRestarting covers
+// https://github.com/rabbitmq/amqp091-go/issues/441: the close error of a
+// failed channel recovery attempt, handled after recovery gave up, doesn't
+// reopen the channel on its released id.
+func TestChannelRecoveryGivesUpWithoutRestarting(t *testing.T) {
+	rwc, srv := newSession(t)
+	t.Cleanup(func() { _ = rwc.Close() })
+
+	afterGivingUp := make(chan []message, 1)
+	go func() {
+		srv.connectionOpen()
+		srv.channelOpen(1)
+		srv.recv(1, &basicQos{})
+		srv.send(1, &basicQosOk{})
+		srv.recv(1, &queueDeclare{})
+		srv.send(1, &channelClose{ReplyCode: NotFound, ReplyText: "NOT_FOUND - no queue"})
+		srv.recv(1, &channelCloseOk{})
+		srv.channelOpen(1)
+		srv.recv(1, &basicQos{})
+		srv.send(1, &channelClose{ReplyCode: NotFound, ReplyText: "NOT_FOUND - simulated"})
+		srv.recv(1, &channelCloseOk{})
+		afterGivingUp <- methodsUntilConnectionClose(srv)
+	}()
+
+	handled := make(chan struct{}, 2)
+	conn, err := DialConfig("amqp://guest:guest@localhost:5672/", Config{
+		Dial: func(network, addr string) (net.Conn, error) { return fakeNetConn{rwc}, nil },
+		Recovery: &Recovery{
+			ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 1, RetryInterval: time.Millisecond},
+			ConnectionRecovery: signalChannelCloseRecovery{&DefaultConnectionRecovery{}, handled},
+		},
+	})
+	if err != nil {
+		t.Fatalf("DialConfig: %v", err)
+	}
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel: %v", err)
+	}
+	if err := ch.Qos(10, 0, false); err != nil {
+		t.Fatalf("Qos: %v", err)
+	}
+
+	if _, err := ch.QueueDeclarePassive("missing", false, false, false, false, nil); err == nil {
+		t.Fatal("expected the passive declare to fail")
+	}
+	// The soft error, then the close error of the failed attempt.
+	for i := 0; i < 2; i++ {
+		select {
+		case <-handled:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("channel close error %d was not handled", i+1)
+		}
+	}
+	if state := ch.lifeCycle.State(); state != StateClosed {
+		t.Fatalf("expected the channel in StateClosed, got %v", state)
+	}
+
+	if err := conn.Close(); err != nil {
+		t.Fatalf("conn.Close(): %v", err)
+	}
+	select {
+	case methods := <-afterGivingUp:
+		if len(methods) != 0 {
+			t.Fatalf("expected nothing sent after recovery gave up, got %d methods starting with %T", len(methods), methods[0])
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server did not receive connection.close")
+	}
+}
+
+// TestConnectionRecoveryGivesUpWithoutRestarting covers
+// https://github.com/rabbitmq/amqp091-go/issues/425: the close error of a
+// failed connection recovery attempt, handled after recovery gave up, doesn't
+// redial and revive the connection.
+func TestConnectionRecoveryGivesUpWithoutRestarting(t *testing.T) {
+	rwc1, srv1 := newSession(t)
+	rwc2, srv2 := newSession(t)
+	t.Cleanup(func() {
+		_ = rwc1.Close()
+		_ = rwc2.Close()
+	})
+
+	var dials atomic.Int32
+	dial := func(network, addr string) (net.Conn, error) {
+		switch dials.Add(1) {
+		case 1:
+			return fakeNetConn{rwc1}, nil
+		case 2:
+			return fakeNetConn{rwc2}, nil
+		default:
+			return nil, errors.New("unexpected redial")
+		}
+	}
+
+	go func() {
+		srv1.connectionOpen()
+		srv1.channelOpen(1)
+	}()
+
+	handled := make(chan struct{}, 2)
+	conn, err := DialConfig("amqp://guest:guest@localhost:5672/", Config{
+		Dial: dial,
+		Recovery: &Recovery{
+			ReconnectionConfig: &ReconnectionConfig{MaxRetryCount: 1, RetryInterval: time.Millisecond},
+			ConnectionRecovery: signalConnectionCloseRecovery{&DefaultConnectionRecovery{}, handled},
+		},
+	})
+	if err != nil {
+		t.Fatalf("DialConfig: %v", err)
+	}
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel: %v", err)
+	}
+
+	// The recovery attempt completes the handshake, then loses the socket on
+	// channel.open, so its reader reports an error of its own.
+	go func() {
+		srv2.connectionOpen()
+		srv2.recv(1, &channelOpen{})
+		_ = srv2.S.Close()
+	}()
+	_ = srv1.S.Close()
+
+	// The first connection's close error, then the failed attempt's.
+	for i := 0; i < 2; i++ {
+		select {
+		case <-handled:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("connection close error %d was not handled", i+1)
+		}
+	}
+	if n := dials.Load(); n != 2 {
+		t.Fatalf("expected the initial dial and one recovery attempt, got %d dials", n)
+	}
+	if state := conn.lifeCycle.State(); state != StateClosed {
+		t.Fatalf("expected the connection in StateClosed, got %v", state)
+	}
+	if state := ch.lifeCycle.State(); state != StateClosed {
+		t.Fatalf("expected the channel in StateClosed, got %v", state)
+	}
+	if _, err := conn.Channel(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("expected ErrClosed from Channel(), got %v", err)
+	}
+}
+
+type ignoreChannelCloseRecovery struct{ *DefaultConnectionRecovery }
+
+func (ignoreChannelCloseRecovery) OnChannelClose(*Channel, *Error) {}
+
+// TestCloseTearsDownChannelKeptAfterSoftError covers a channel closed by a
+// broker soft error and left unrecovered: a later Close() must tear it down.
+func TestCloseTearsDownChannelKeptAfterSoftError(t *testing.T) {
+	rwc, srv := newSession(t)
+	t.Cleanup(func() { _ = rwc.Close() })
+
+	softError := make(chan struct{})
+	go func() {
+		srv.connectionOpen()
+		srv.channelOpen(1)
+		<-softError
+		srv.send(1, &channelClose{ReplyCode: PreconditionFailed, ReplyText: "test"})
+		srv.recv(1, &channelCloseOk{})
+		srv.connectionClose()
+	}()
+
+	conn, err := DialConfig("amqp://guest:guest@localhost:5672/", Config{
+		Dial: func(network, addr string) (net.Conn, error) { return fakeNetConn{rwc}, nil },
+		Recovery: &Recovery{
+			ConnectionRecovery: ignoreChannelCloseRecovery{&DefaultConnectionRecovery{}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("DialConfig: %v", err)
+	}
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("Channel: %v", err)
+	}
+	closes := ch.NotifyClose(make(chan *Error, 1))
+
+	close(softError)
+	select {
+	case err := <-closes:
+		if err == nil || err.Code != PreconditionFailed {
+			t.Fatalf("expected a PRECONDITION_FAILED close, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("channel was not closed by the soft error")
+	}
+
+	if err := ch.Close(); err != nil {
+		t.Fatalf("ch.Close(): %v", err)
+	}
+	assertChannelTornDown(t, conn, ch, closes)
+
+	if err := conn.Close(); err != nil {
+		t.Fatalf("conn.Close(): %v", err)
+	}
+}
+
 // TestDialConfigDefaultsFrameSizeWhenUnset verifies that a caller who never
 // touches Config.FrameSize (the common case for Dial/DialTLS/DialConfig) does
 // not silently negotiate an "unlimited" frame size just because the broker
