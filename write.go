@@ -327,6 +327,15 @@ func writeLongstr(w io.Writer, s string) (err error) {
 'x': []byte
 */
 func writeField(w io.Writer, value any) (err error) {
+	return writeFieldDepth(w, value, 0)
+}
+
+// writeFieldDepth mirrors the read side's maxFieldDepth limit so that
+// cyclic or excessively nested tables/arrays fail with an error instead of
+// recursing until the goroutine stack overflows, including on paths that
+// encode a table without validating it first. depth is the nesting depth
+// of value itself when value is a Table or []any.
+func writeFieldDepth(w io.Writer, value any, depth int) (err error) {
 	var buf [9]byte
 	var enc []byte
 
@@ -402,11 +411,14 @@ func writeField(w io.Writer, value any) (err error) {
 		enc = append(buf[:5], []byte(v)...)
 
 	case []any: // field-array
+		if depth > maxFieldDepth {
+			return fmt.Errorf("array nesting exceeds maximum depth %d: %w", maxFieldDepth, ErrSyntax)
+		}
 		buf[0] = 'A'
 
 		sec := new(bytes.Buffer)
 		for _, val := range v {
-			if err = writeField(sec, val); err != nil {
+			if err = writeFieldDepth(sec, val, depth+1); err != nil {
 				return
 			}
 		}
@@ -428,10 +440,13 @@ func writeField(w io.Writer, value any) (err error) {
 		enc = buf[:9]
 
 	case Table:
+		if depth > maxFieldDepth {
+			return fmt.Errorf("table nesting exceeds maximum depth %d: %w", maxFieldDepth, ErrSyntax)
+		}
 		if _, err = w.Write([]byte{'F'}); err != nil {
 			return
 		}
-		return writeTable(w, v)
+		return writeTableDepth(w, v, depth)
 
 	case []byte:
 		buf[0] = 'x'
@@ -460,13 +475,17 @@ func writeField(w io.Writer, value any) (err error) {
 // writeTable serializes a Table to the given writer.
 // It writes each key-value pair and returns the serialized data as a longstr.
 func writeTable(w io.Writer, table Table) (err error) {
+	return writeTableDepth(w, table, 0)
+}
+
+func writeTableDepth(w io.Writer, table Table, depth int) (err error) {
 	var buf bytes.Buffer
 
 	for key, val := range table {
 		if err = writeShortstr(&buf, key); err != nil {
 			return fmt.Errorf("writing key %q: %w", key, err)
 		}
-		if err = writeField(&buf, val); err != nil {
+		if err = writeFieldDepth(&buf, val, depth+1); err != nil {
 			return fmt.Errorf("writing value for key %q: %w", key, err)
 		}
 	}

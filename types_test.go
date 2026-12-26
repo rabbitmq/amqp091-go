@@ -129,3 +129,35 @@ func TestValidateField(t *testing.T) {
 		t.Error("validateField should fail for unsupported type but it didn't")
 	}
 }
+
+func nestedTable(levels int) Table {
+	tbl := Table{"leaf": "x"}
+	for i := 1; i < levels; i++ {
+		tbl = Table{"n": tbl}
+	}
+	return tbl
+}
+
+func TestValidateRejectsExcessiveNesting(t *testing.T) {
+	// The read side rejects tables/arrays nested deeper than maxFieldDepth;
+	// validation must reject the same shapes instead of recursing forever
+	// on cyclic or deeply nested values.
+	if err := nestedTable(maxFieldDepth + 1).Validate(); err != nil {
+		t.Errorf("table nested to the read-side limit should validate: %s", err)
+	}
+	if err := nestedTable(maxFieldDepth + 2).Validate(); err == nil {
+		t.Error("validateField should fail for table nested beyond maxFieldDepth")
+	}
+
+	cyclic := Table{}
+	cyclic["self"] = cyclic
+	if err := cyclic.Validate(); err == nil {
+		t.Error("validateField should fail for a cyclic table")
+	}
+
+	cyclicArray := make([]any, 1)
+	cyclicArray[0] = cyclicArray
+	if err := (Table{"a": cyclicArray}).Validate(); err == nil {
+		t.Error("validateField should fail for a cyclic array")
+	}
+}
