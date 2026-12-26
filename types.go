@@ -422,6 +422,14 @@ const (
 type Table map[string]any
 
 func validateField(f any) error {
+	return validateFieldDepth(f, 0)
+}
+
+// validateFieldDepth mirrors the read side's maxFieldDepth limit so that
+// cyclic or excessively nested tables/arrays are rejected with an error
+// instead of recursing until the goroutine stack overflows. depth is the
+// nesting depth of f itself when f is a Table or []any.
+func validateFieldDepth(f any, depth int) error {
 	switch fv := f.(type) {
 	case nil, bool, byte, int8, int16, int32, int64, uint16, uint32, float32, float64, string, []byte, Decimal, time.Time:
 		return nil
@@ -433,19 +441,25 @@ func validateField(f any) error {
 		return nil
 
 	case []any:
+		if depth > maxFieldDepth {
+			return fmt.Errorf("array nesting exceeds maximum depth %d", maxFieldDepth)
+		}
 		for _, v := range fv {
-			if err := validateField(v); err != nil {
+			if err := validateFieldDepth(v, depth+1); err != nil {
 				return fmt.Errorf("in array %s", err)
 			}
 		}
 		return nil
 
 	case Table:
+		if depth > maxFieldDepth {
+			return fmt.Errorf("table nesting exceeds maximum depth %d", maxFieldDepth)
+		}
 		for k, v := range fv {
 			if len(k) > 255 {
 				return fmt.Errorf("table key %q exceeds 255 bytes", k)
 			}
-			if err := validateField(v); err != nil {
+			if err := validateFieldDepth(v, depth+1); err != nil {
 				return fmt.Errorf("table field %q %s", k, err)
 			}
 		}

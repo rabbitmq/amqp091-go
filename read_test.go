@@ -274,17 +274,11 @@ func TestReadArrayOversizeLengthReturnsError(t *testing.T) {
 // nested far deeper than maxFieldDepth returns an error rather than
 // recursing until the goroutine stack overflows.
 func TestReadFieldDeepNestingReturnsErrorInsteadOfCrashing(t *testing.T) {
-	var nested any = Table{"v": int32(1)}
-	for i := 0; i < maxFieldDepth*4; i++ {
-		nested = Table{"nested": nested}
-	}
+	// Hand-encoded: writeField rejects nesting this deep, but a peer can
+	// still send these wire bytes.
+	buf := bytes.NewBuffer(nestedTableFieldBytes(maxFieldDepth * 4))
 
-	var buf bytes.Buffer
-	if err := writeField(&buf, nested); err != nil {
-		t.Fatalf("failed to build fixture: %v", err)
-	}
-
-	_, err := readField(&buf)
+	_, err := readField(buf)
 	if err == nil {
 		t.Fatal("expected error for deeply nested table, got nil")
 	}
@@ -487,20 +481,39 @@ func fuzzSeedFrames(t testing.TB) [][]byte {
 	return seeds
 }
 
-func fuzzSeedFields(t testing.TB) [][]byte {
-	var nested any = Table{}
-	for i := 0; i <= maxFieldDepth; i++ {
-		nested = Table{"n": nested}
+// nestedTableFieldBytes hand-encodes an empty table wrapped in wraps
+// single-key tables, as a field value. It bypasses writeField, which
+// rejects nesting deeper than maxFieldDepth, so tests can still build
+// the wire bytes a peer could send.
+func nestedTableFieldBytes(wraps int) []byte {
+	nested := []byte{'F', 0, 0, 0, 0}
+	for i := 0; i < wraps; i++ {
+		var buf bytes.Buffer
+		buf.WriteByte('F')
+		_ = binary.Write(&buf, binary.BigEndian, uint32(2+len(nested)))
+		buf.WriteByte(1)
+		buf.WriteByte('n')
+		buf.Write(nested)
+		nested = buf.Bytes()
 	}
+	return nested
+}
+
+func fuzzSeedFields(t testing.TB) [][]byte {
+	// A table nested beyond maxFieldDepth, hand-encoded because
+	// writeField rejects such values; the read side must still be
+	// fuzzed with the wire bytes a peer could send.
+	nested := nestedTableFieldBytes(maxFieldDepth + 1)
 
 	var seeds [][]byte
-	for _, v := range []any{fuzzSeedTable(), []any{fuzzSeedTable(), fuzzSeedTable()}, nested} {
+	for _, v := range []any{fuzzSeedTable(), []any{fuzzSeedTable(), fuzzSeedTable()}} {
 		var buf bytes.Buffer
 		if err := writeField(&buf, v); err != nil {
 			t.Fatalf("failed to build seed field: %v", err)
 		}
 		seeds = append(seeds, buf.Bytes())
 	}
+	seeds = append(seeds, nested)
 
 	for _, tag := range []byte("tBbsIlLuifdDSATFxV?") {
 		seeds = append(seeds, []byte{tag})

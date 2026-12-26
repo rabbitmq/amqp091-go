@@ -29,3 +29,25 @@ func TestWriteShortstrExact255Succeeds(t *testing.T) {
 		t.Fatalf("wrong output length: %d", buf.Len())
 	}
 }
+
+func TestWriteTableRejectsExcessiveNesting(t *testing.T) {
+	var buf bytes.Buffer
+	if err := writeTable(&buf, nestedTable(maxFieldDepth+1)); err != nil {
+		t.Errorf("table nested to the read-side limit should encode: %s", err)
+	}
+	if _, err := readTable(&buf); err != nil {
+		t.Errorf("table nested to the limit should decode on the read side: %s", err)
+	}
+
+	buf.Reset()
+	if err := writeTable(&buf, nestedTable(maxFieldDepth+2)); err == nil {
+		t.Error("writeTable should fail for table nested beyond maxFieldDepth")
+	}
+
+	cyclic := Table{}
+	cyclic["self"] = cyclic
+	buf.Reset()
+	if err := writeTable(&buf, cyclic); err == nil {
+		t.Error("writeTable should fail for a cyclic table")
+	}
+}
