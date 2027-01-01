@@ -77,7 +77,9 @@ type Config struct {
 	// bindings on the server.  Dial sets this to the path parsed from the URL.
 	Vhost string
 
-	// ChannelMax caps the number of channels. 0 means 2^16 - 1.
+	// ChannelMax caps the number of channels. With DialConfig, 0 uses the
+	// channel_max value from the URI if set, otherwise the server's limit,
+	// or 2047 if the server does not set one.
 	ChannelMax uint16
 
 	// FrameSize caps the max AMQP frame size in bytes.
@@ -90,8 +92,9 @@ type Config struct {
 	//   > 0: explicit cap, negotiated down to the broker's max if lower.
 	FrameSize int
 
-	// Heartbeat is the interval between keep-alive frames. Less than 1s uses
-	// the server's interval.
+	// Heartbeat is the interval between keep-alive frames. DialConfig
+	// replaces 0 with 10s unless the URI sets heartbeat; a non-zero value
+	// below 1s uses the server's interval.
 	Heartbeat time.Duration
 
 	// TLSClientConfig specifies the client configuration of the TLS connection
@@ -1444,8 +1447,8 @@ func (c *Connection) openTune(config Config, auth Authentication) error {
 	// https://github.com/rabbitmq/amqp091-go/issues/170
 	c.m.Lock()
 
-	// When the server and client both use default 0, then the max channel is
-	// only limited by uint16.
+	// When the server and client both propose 0, the default channel limit
+	// below applies instead of an unlimited maximum.
 	c.Config.ChannelMax = pickUInt16(config.ChannelMax, tune.ChannelMax)
 	if c.Config.ChannelMax == 0 {
 		c.Config.ChannelMax = defaultChannelMax
